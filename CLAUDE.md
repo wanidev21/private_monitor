@@ -19,7 +19,7 @@ Windows 11 작업표시줄 위에 CPU·RAM·GPU·디스크·네트워크 수치�
 .venv\Scripts\python.exe -m unittest tests.test_overlay.ComputePlacementTest.test_exact_fit_is_allowed
 
 # 실행 (--mock: 더미 데이터). 이미 실행 중이면 뮤텍스 때문에 조용히 종료된다 → 먼저 기존 프로세스 확인
-#   Get-CimInstance Win32_Process | ? { $_.Name -eq 'PCMonitor.exe' -or $_.CommandLine -like '*private_monitor*main.py*' } | select ProcessId, CommandLine
+#   Get-CimInstance Win32_Process | ? { $_.Name -eq 'PCMonitor.exe' -or $_.CommandLine -like "*$PWD\main.py*" } | select ProcessId, CommandLine
 .venv\Scripts\python.exe main.py [--mock]
 
 # 화면 확인 (앱 실행 중일 때): 모든 모니터 작업표시줄 캡처 → PNG 경로 출력
