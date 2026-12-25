@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "PC Monitor - 탭 연결",
+  "version": "0.1.0",
+  "description": "탭 목록을 로컬 PC Monitor에 전달하고 사용자가 선택한 탭만 조작합니다. 탭별 CPU·RAM 측정은 지원하지 않습니다.",
+  "permissions": ["tabs", "storage", "alarms"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": {"service_worker": "background.js"},
+  "action": {"default_popup": "connect.html"}
+}

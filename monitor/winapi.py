@@ -2,8 +2,44 @@
 import ctypes
 import os
 import winreg
+import psutil
 from collections import namedtuple
 from ctypes import wintypes
+
+
+def close_app_windows(identities):
+    """선택 앱의 보이는 최상위 창에만 WM_CLOSE. 저장 확인은 앱이 처리한다."""
+    user32 = ctypes.WinDLL('user32', use_last_error=True)
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    enum = user32.EnumWindows
+    enum.argtypes = [callback_type, wintypes.LPARAM]
+    enum.restype = wintypes.BOOL
+    get_pid = user32.GetWindowThreadProcessId
+    get_pid.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    get_pid.restype = wintypes.DWORD
+    visible = user32.IsWindowVisible
+    visible.argtypes = [wintypes.HWND]
+    visible.restype = wintypes.BOOL
+    post = user32.PostMessageW
+    post.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    post.restype = wintypes.BOOL
+    sent = []
+
+    @callback_type
+    def visit(hwnd, unused):
+        pid = wintypes.DWORD()
+        get_pid(hwnd, ctypes.byref(pid))
+        if pid.value in identities and visible(hwnd):
+            try:
+                if abs(psutil.Process(pid.value).create_time()-identities[pid.value]) <= .00001:
+                    if post(hwnd, 0x0010, 0, 0):
+                        sent.append(hwnd)
+            except psutil.Error:
+                pass
+        return True
+
+    enum(visit, 0)
+    return len(sent)
 
 # ---------------------------------------------------------------------------
 # 작업표시줄 / 오버레이 창

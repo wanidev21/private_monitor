@@ -18,7 +18,7 @@ Windows 11 작업표시줄 위에 CPU·RAM·GPU·디스크·네트워크 수치�
 .venv\Scripts\python.exe -m unittest tests.test_overlay
 .venv\Scripts\python.exe -m unittest tests.test_overlay.ComputePlacementTest.test_exact_fit_is_allowed
 
-# 실행 (--mock: 더미 데이터). 이미 실행 중이면 뮤텍스 때문에 조용히 종료된다 → 먼저 기존 프로세스 확인
+# 실행 (--mock: 더미 데이터). 이미 실행 중이면 기존 인스턴스를 종료시키고 이어받는다(instance.py) → 먼저 기존 프로세스 확인
 #   Get-CimInstance Win32_Process | ? { $_.Name -eq 'PCMonitor.exe' -or $_.CommandLine -like "*$PWD\main.py*" } | select ProcessId, CommandLine
 .venv\Scripts\python.exe main.py [--mock]
 
@@ -33,6 +33,8 @@ Windows 11 작업표시줄 위에 CPU·RAM·GPU·디스크·네트워크 수치�
 
 # exe 빌드 (실행 중인 PCMonitor.exe를 먼저 종료해야 함) → dist\PCMonitor\PCMonitor.exe
 & cmd.exe /c .\build.bat /nopause
+# 설치 (%LOCALAPPDATA%\Programs\PCMonitor + 바로가기 + 실행). 사용자용 원클릭은 setup.bat(빌드+설치), SPEC §7
+& cmd.exe /c .\install.bat /nopause
 ```
 
 ## 아키텍처 한눈에
@@ -51,6 +53,7 @@ Windows 11 작업표시줄 위에 CPU·RAM·GPU·디스크·네트워크 수치�
 | `display.py` | (순수) | 오버레이·툴팁·팝업 문자열과 부하색 | §6.4 |
 | `graph.py` | (순수 + tk) | 히스토리 시리즈·좌표, 미니 그래프 | §6.5 |
 | `iconrender.py` | (순수) | Pillow로 오버레이 디자인 6종 렌더링 (웹 미리보기도 같은 함수) | §6.7 |
+| `instance.py` | (공용) | 단일 인스턴스 뮤텍스 + 다시 실행 시 기존 인스턴스 교체 | §6.1-1 |
 | `config.py`, `paths.py` | (공용) | 스키마 검증 + 원자적 저장 / 데이터·리소스 경로 | §6.1, §6.2 |
 | `winapi.py`, `fonts.py`, `startup.py` | (공용) | ctypes Win32 / 레지스트리 글꼴 / HKCU Run 자동 실행 | §6.6, §6.8, §6.16 |
 
@@ -81,7 +84,7 @@ Windows 11 작업표시줄 위에 CPU·RAM·GPU·디스크·네트워크 수치�
 **exe (콘솔 없음)**
 - `sys.stdout/stderr`가 None → main이 devnull로 대체. uvicorn은 `log_config=None` 필수 (없으면 isatty에서 크래시).
 - subprocess를 쓰면 `CREATE_NO_WINDOW`. 글꼴 목록은 PowerShell이 아니라 `tkinter.font.families()`.
-- `build.bat`은 **CRLF**를 유지하고, `if (...)` 블록 안 `echo`에 괄호를 쓰지 않는다. `--onefile` 금지 (onedir만).
+- `build.bat`·`install.bat`·`setup.bat`은 **CRLF**, `setup.ps1`은 **UTF-8 BOM**(PS 5.1 한글)을 유지하고, `if (...)` 블록 안 `echo`에 괄호를 쓰지 않는다. `--onefile` 금지 (onedir만).
 - 런타임 import를 새로 추가하면 `build.bat`의 `--hidden-import`가 필요한지 `build\PCMonitor\warn-PCMonitor.txt`로 확인한다.
 
 **웹서버**

@@ -6,6 +6,8 @@
 import io
 import logging
 import socket
+import secrets
+import psutil
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
@@ -13,6 +15,9 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from monitor import fonts, iconrender, paths, winapi
+from monitor.cleanup import CleanupInventory
+from monitor.browser import BrowserBridge
+from monitor.processes import ProcessInventory
 from monitor.config import OVERLAY_LOOKS
 
 log = logging.getLogger(__name__)
@@ -44,6 +49,9 @@ def _require_json(request: Request) -> None:
 def create_app(collector, config, font_names: list[str], tray=None, template_dir: str | None = None,
                notifier=None, sync_auto_start=None) -> FastAPI:
     """sync_auto_start(enabled): auto_start가 바뀌면 레지스트리에 반영하는 함수 (테스트에서는 가짜 주입)."""
+    cleanup = CleanupInventory()
+    browser = BrowserBridge()
+    inventory = ProcessInventory()
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     templates = Jinja2Templates(directory=template_dir or paths.get_template_dir())
 
@@ -51,7 +59,24 @@ def create_app(collector, config, font_names: list[str], tray=None, template_dir
     async def check_host(request: Request, call_next):
         if not host_allowed(request.headers.get("host", "")):
             return JSONResponse({"detail": "forbidden host"}, status_code=403)
-        return await call_next(request)
+        if request.url.path.startswith(("/api/browser", "/api/cleanup", "/api/processes")):
+            try:
+                length = int(request.headers.get("content-length", "0"))
+            except ValueError:
+                return JSONResponse({"detail": "잘못된 길이"}, status_code=400)
+            if length > 1024*1024 or length < 0:
+                return JSONResponse({"detail": "요청 크기 초과"}, status_code=413)
+        origin = request.headers.get("origin", "")
+        extension = origin.startswith("chrome-extension://") and request.url.path.startswith("/api/browser/")
+        if request.method == "OPTIONS" and extension:
+            return Response(status_code=204, headers={"Access-Control-Allow-Origin": origin,
+                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type, X-PC-Monitor-Key", "Vary": "Origin"})
+        response = await call_next(request)
+        if extension:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Vary"] = "Origin"
+        return response
 
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request):
@@ -63,6 +88,124 @@ def create_app(collector, config, font_names: list[str], tray=None, template_dir
         if data is None:
             raise HTTPException(status_code=503, detail="수집 중")
         return data
+
+    def require_key(request):
+        if not secrets.compare_digest(request.headers.get("x-pc-monitor-key", ""), browser.token):
+            raise HTTPException(status_code=403, detail="연결 키가 올바르지 않습니다")
+
+    @app.get("/api/session")
+    def session():
+        return JSONResponse({"key": browser.token}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/browser")
+    def browser_status():
+        return JSONResponse(browser.snapshot(), headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/browser/snapshot")
+    async def browser_snapshot(request: Request):
+        require_key(request)
+        _require_json(request)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("객체가 필요합니다")
+            browser.receive(body)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+        return {"ok": True}
+
+    @app.get("/api/browser/commands")
+    def browser_commands(request: Request):
+        require_key(request)
+        return JSONResponse(browser.take(), headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/browser/action")
+    async def browser_action(request: Request):
+        require_key(request)
+        _require_json(request)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("객체가 필요합니다")
+            command_id = browser.enqueue(body)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+        return {"queued": command_id}
+
+    @app.post("/api/browser/result")
+    async def browser_result(request: Request):
+        require_key(request)
+        _require_json(request)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("객체가 필요합니다")
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+        browser.report(body)
+        return {"ok": True}
+
+    @app.post("/api/processes/app/close")
+    async def close_app(request: Request):
+        require_key(request)
+        _require_json(request)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or body.get("confirm") is not True or not isinstance(body.get("id"), str):
+                raise ValueError("앱 종료 확인이 필요합니다")
+            from starlette.concurrency import run_in_threadpool
+            return await run_in_threadpool(inventory.apps.close, body["id"])
+        except (ValueError, psutil.Error, OSError) as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+
+    @app.post("/api/processes/app/force")
+    async def force_app(request: Request):
+        require_key(request)
+        _require_json(request)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or body.get("confirm") is not True or not isinstance(body.get("operation_id"), str):
+                raise ValueError("앱 강제 종료 확인이 필요합니다")
+            from starlette.concurrency import run_in_threadpool
+            return await run_in_threadpool(inventory.apps.force, body["operation_id"])
+        except (ValueError, psutil.Error, OSError) as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+
+    @app.post("/api/processes/terminate")
+    async def terminate_process(request: Request):
+        require_key(request)
+        _require_json(request)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or body.get("confirm") is not True:
+                raise ValueError("종료 확인이 필요합니다")
+            from starlette.concurrency import run_in_threadpool
+            return await run_in_threadpool(inventory.terminate, body.get("pid"), body.get("created"))
+        except (ValueError, psutil.Error, OSError) as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+
+    @app.post("/api/cleanup/scan")
+    def cleanup_scan(request: Request):
+        require_key(request)
+        _require_json(request)
+        return cleanup.scan()
+
+    @app.post("/api/cleanup/delete")
+    async def cleanup_delete(request: Request):
+        require_key(request)
+        _require_json(request)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or body.get("confirm") is not True:
+                raise ValueError("삭제 확인이 필요합니다")
+            from starlette.concurrency import run_in_threadpool
+            return await run_in_threadpool(cleanup.delete, body.get("ids"))
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+
+    @app.get("/api/processes")
+    def processes():
+        return JSONResponse(inventory.snapshot(), headers={"Cache-Control": "no-store"})
 
     @app.get("/api/history")
     def history():

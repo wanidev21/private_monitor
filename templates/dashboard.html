@@ -54,6 +54,19 @@
   .dim { color: var(--fg-dim); }
   .right { text-align: right; }
 
+  .resource-controls { display:flex; gap:12px; flex-wrap:wrap; align-items:center; margin:14px 0; }
+  .resource-card { padding:16px 0; border-bottom:1px solid var(--graph-bg); overflow-wrap:anywhere; }
+  .app-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:12px 0; }
+  .app-actions .primary { padding:10px 18px; }
+  .app-feedback { line-height:1.6; }
+  .resource-card h3 { margin:0 0 7px; font-size:15px; }
+  .resource-card p { margin:7px 0; line-height:1.6; }
+  .resource-metrics { font-variant-numeric:tabular-nums; color:var(--accent-cpu); }
+  .advice-label { display:inline-block; padding:3px 8px; border:1px solid currentColor; border-radius:5px; font-size:12px; margin-right:8px; }
+  .advice-keep { color:#FFB74D; } .advice-optional { color:#81C784; }
+  .advice-review { color:#B0BEC5; } .advice-browser { color:#4FC3F7; }
+  .resource-card summary { cursor:pointer; margin:10px 0; }
+  .btn:disabled { opacity:.5; cursor:not-allowed; }
   #settings { margin-bottom: 16px; }
   /* minmax(0, 1fr): 넓은 미리보기 이미지가 열을 늘려 옆 섹션을 덮지 않도록 (캡처로 확인된 문제) */
   .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(460px, 100%), 1fr)); gap: 8px 32px; }
@@ -220,7 +233,31 @@
     <div class="card-head"><h2 style="color:var(--accent-disk)">Disks</h2></div>
     <div id="disk-rows"><div class="dim">수집 중…</div></div>
   </div>
-</main>
+
+<section class="card" style="margin-top:16px">
+  <details id="resource-panel"><summary style="cursor:pointer;font-weight:600">앱별 자원 사용량</summary>
+  <p class="dim">무슨 일을 하는지와 종료 전에 확인할 점을 함께 보여줍니다. ‘안 쓰면 종료 고려’도 현재 작업이 끝났는지 직접 확인해야 합니다. 여기서 종료는 파일 삭제가 아닙니다.</p>
+  <div class="resource-controls">
+  <label>정렬 기준 <select id="resource-sort"><option value="ram_mb">RAM 사용량</option><option value="cpu">CPU 사용률</option></select></label>
+  <label>정렬 방향 <select id="resource-direction"><option value="desc">많은 순 ↓</option><option value="asc">적은 순 ↑</option></select></label>
+  <label>종료 조언 <select id="resource-filter"><option value="all">전체</option><option value="optional">안 쓰면 종료 고려</option><option value="keep">유지 권장</option><option value="review">확인 후 판단</option><option value="browser">탭별 정리 권장</option></select></label>
+  </div><p id="resource-status" class="dim" role="status"></p>
+  <p id="app-global-result" class="app-feedback" role="status"></p>
+  <div id="resource-list"></div></details>
+</section>
+<section class="card" style="margin-top:16px"><details id="browser-panel">
+<summary style="cursor:pointer;font-weight:600">Chrome 탭 상세</summary>
+<p class="dim">탭별 CPU·RAM 측정은 지원하지 않습니다. 탭 상태를 확인하고 필요한 항목만 조작할 수 있습니다. 한 프로필 연결을 지원합니다.</p>
+<details><summary>확장 연결 방법</summary><p>chrome://extensions → 개발자 모드 → 압축해제된 확장 프로그램 로드 → chrome_extension 폴더를 선택하세요.</p>
+<button class="btn" id="pair-key">연결 키 표시</button><input id="pair-value" readonly aria-label="연결 키" style="width:min(100%,480px)" hidden>
+<p class="dim">확장 아이콘에서 현재 대시보드 포트와 키를 입력합니다. 앱을 재시작하면 키가 바뀝니다. 탭 목록은 연결된 동안에만 로컬 PC에 전달하며 디스크에 저장하지 않습니다.</p></details>
+<p id="browser-status" role="status"></p><div id="browser-list"></div><p id="browser-result" role="status"></p>
+</details></section><section class="card" style="margin-top:16px"><details id="cleanup-panel">
+<summary style="cursor:pointer;font-weight:600">임시 파일 선택 정리</summary>
+<p class="dim">사용자 Temp 폴더에서 수정·접근 시각이 7일 이상 지난 .tmp/.temp 파일을 찾습니다. 오래되었다고 반드시 불필요한 파일은 아닙니다. 최대 300개이며 링크·폴더는 삭제하지 않습니다.</p>
+<button id="cleanup-scan" class="btn">정리 후보 검사</button> <button id="cleanup-delete" class="btn" disabled>선택 파일 영구 삭제</button>
+<p id="cleanup-status" role="status"></p><div id="cleanup-list"></div><pre id="cleanup-result" style="white-space:pre-wrap;overflow-wrap:anywhere" role="status"></pre>
+</details></section></main>
 
 <script>const INITIAL_CONFIG = {{ initial_config | tojson }};</script>
 <script>
@@ -478,6 +515,219 @@ function drawGraphs() {
   drawGraph($("graph-gpu"), [{ key: "gpu", color: "--accent-gpu" }], false);
   drawGraph($("graph-net"), [{ key: "net_down", color: "--accent-net-down" }, { key: "net_up", color: "--accent-net-up" }], true);
 }
+
+
+let sessionKey = null;
+async function getKey() {
+  if (!sessionKey) {
+    const res = await fetch('/api/session', {cache:'no-store'});
+    if (!res.ok) throw new Error('연결 키 조회 실패');
+    sessionKey = (await res.json()).key;
+  }
+  return sessionKey;
+}
+async function resourcePost(path, body) {
+  const response = await fetch(path, {method:'POST',headers:{'Content-Type':'application/json','X-PC-Monitor-Key':await getKey()},body:JSON.stringify(body)});
+  const result = await response.json();
+  if (!response.ok) { if (response.status===403) sessionKey=null; throw new Error(result.detail || '요청 실패'); }
+  return result;
+}
+$('pair-key').onclick = async () => {
+  try { $('pair-value').value=await getKey(); $('pair-value').hidden=false; $('pair-value').select(); }
+  catch(e) { $('browser-status').textContent=e.message; }
+};
+let browserBusy=false;
+async function refreshBrowser() {
+  if (!$('browser-panel').open || document.hidden || browserBusy) return;
+  browserBusy=true;
+  try {
+    const response=await fetch('/api/browser',{cache:'no-store'});
+    if (!response.ok) throw new Error('연결 조회 실패');
+    const data=await response.json();
+    $('browser-status').textContent=data.connected ? `연결됨 · ${data.tabs.length}개 탭 · ${new Date(data.updated*1000).toLocaleTimeString()} 기준` : '확장 연결 대기 — 연결 키와 확장 상태를 확인하세요';
+    const list=$('browser-list'); list.replaceChildren();
+    for (const tab of data.tabs) {
+      const row=resourceText('div','',list); row.style.cssText='padding:12px 0;border-bottom:1px solid var(--graph-bg);overflow-wrap:anywhere';
+      resourceText('strong',tab.title || '제목 없음',row);
+      let domain; try { domain=new URL(tab.url).hostname || tab.url; } catch { domain=tab.url; }
+      resourceText('div',domain,row).title=tab.url;
+      resourceText('p',[tab.active?'현재 탭':'백그라운드',tab.audible?'소리 재생':'',tab.pinned?'고정':'',tab.discarded?'비활성화됨':''].filter(Boolean).join(' · '),row).className='dim';
+      for (const [action,label] of [['focus','탭 보기'],['discard','비활성화'],['close','탭 닫기']]) {
+        const button=resourceText('button',label,row); button.className='btn'; button.style.marginRight='6px';
+        button.disabled=!data.connected || (action==='discard' && (tab.active || tab.audible || tab.pinned || tab.discarded));
+        button.onclick=async () => {
+          if (action!=='focus' && !confirm(`${tab.title}\n${action==='close'?'이 탭을 닫을까요? 미저장 작업이 사라질 수 있습니다.':'탭을 비활성화할까요? 다시 열면 페이지가 재로딩되며 미저장 상태에 영향을 줄 수 있습니다.'}`)) return;
+          button.disabled=true;
+          try { await resourcePost('/api/browser/action',{action,id:tab.id,url:tab.url}); $('browser-result').textContent='명령 전달 대기 중…'; }
+          catch(e) { $('browser-result').textContent=e.message; }
+        };
+      }
+    }
+    if (data.results.length) $('browser-result').textContent=data.results.at(-1).message;
+  } catch(e) { $('browser-status').textContent=e.message; }
+  finally {browserBusy=false;}
+}
+$('browser-panel').addEventListener('toggle',refreshBrowser);
+setInterval(refreshBrowser,3000);
+let cleanupFiles=[];
+let cleanupWorking=false;
+$('cleanup-scan').onclick=async () => {
+  if (cleanupWorking) return;
+  cleanupWorking=true; $('cleanup-scan').disabled=true; $('cleanup-delete').disabled=true;
+  $('cleanup-list').replaceChildren(); $('cleanup-result').textContent=''; $('cleanup-status').textContent='검사 중…';
+  try {
+    const data=await resourcePost('/api/cleanup/scan',{}); cleanupFiles=data.files;
+    $('cleanup-status').textContent=`${data.root} · 후보 ${data.files.length}개 · ${(data.files.reduce((n,f)=>n+f.bytes,0)/1048576).toFixed(1)} MB${data.limited?' · 검사 한도 도달, 일부 결과입니다':''}`;
+    for (const file of data.files) {
+      const label=resourceText('label','',$('cleanup-list'));
+      label.style.cssText='display:block;padding:8px 0;overflow-wrap:anywhere';
+      const check=document.createElement('input'); check.type='checkbox'; check.value=file.id; label.appendChild(check);
+      resourceText('span',` ${file.path} · ${(file.bytes/1048576).toFixed(2)} MB · ${new Date(file.modified*1000).toLocaleString()}`,label);
+      resourceText('div',file.reason,label).className='dim';
+      check.onchange=() => {$('cleanup-delete').disabled=!document.querySelector('#cleanup-list input:checked');};
+    }
+  } catch(e) {$('cleanup-status').textContent=e.message;}
+  finally {cleanupWorking=false; $('cleanup-scan').disabled=false;}
+};
+$('cleanup-delete').onclick=async () => {
+  const ids=Array.from(document.querySelectorAll('#cleanup-list input:checked'),e=>e.value);
+  const bytes=cleanupFiles.filter(f=>ids.includes(f.id)).reduce((n,f)=>n+f.bytes,0);
+  if (cleanupWorking || !ids.length || !confirm(`선택한 ${ids.length}개 파일 (${(bytes/1048576).toFixed(2)} MB)을 영구 삭제할까요? 휴지통으로 이동하지 않습니다.`)) return;
+  cleanupWorking=true; $('cleanup-delete').disabled=true; $('cleanup-scan').disabled=true;
+  try {
+    const data=await resourcePost('/api/cleanup/delete',{ids,confirm:true});
+    $('cleanup-result').textContent=`삭제 확인 ${data.results.filter(r=>r.ok).length}개 · ${(data.deleted_bytes/1048576).toFixed(2)} MB\n`+data.results.map(r=>(r.ok?'완료: ':'건너뜀: ')+r.message).join('\n');
+    for(const check of document.querySelectorAll('#cleanup-list input')) {
+      if(ids.includes(check.value)) { check.checked=false; check.disabled=true; }
+    }
+  } catch(e) {$('cleanup-result').textContent=e.message;}
+  finally {cleanupWorking=false; $('cleanup-scan').disabled=false;}
+};
+let resourceBusy = false;
+let resourceData = null;
+const appActionStates=new Map();
+function addAppActions(card,group,info) {
+  const actions=resourceText('div','',card); actions.className='app-actions';
+  const state=appActionStates.get(group.path);
+  if (group.action?.can_close) {
+    const close=resourceText('button',`${info.title} 종료 요청`,actions); close.className='btn primary';
+    close.disabled=!!state?.busy;
+    close.onclick=()=>performAppAction(group,info,false);
+    if(state?.force_available) {
+      const force=resourceText('button',`${info.title} 강제 종료`,actions); force.className='btn'; force.disabled=!!state.busy;
+      force.onclick=()=>performAppAction(group,info,true);
+    }
+    resourceText('span','앱 전체를 대상으로 합니다. 내부 번호를 고를 필요가 없습니다.',actions).className='dim';
+  } else if (info.level==='browser') {
+    const tabs=resourceText('button','탭별 정리 열기',actions); tabs.className='btn';
+    tabs.onclick=()=>{ $('browser-panel').open=true; $('browser-panel').scrollIntoView({behavior:'smooth',block:'start'}); refreshBrowser(); };
+  } else {
+    resourceText('span',info.level==='keep' ? '이 항목은 종료하지 않도록 보호합니다.' : '공용 실행기 또는 확인되지 않은 항목입니다. 앱 전체 종료 대신 실행한 작업을 먼저 확인하세요.',actions).className='dim';
+  }
+  if(state?.message) resourceText('p',state.message,card).className='app-feedback';
+}
+async function performAppAction(group,info,force) {
+  const state=appActionStates.get(group.path);
+  if(state?.busy) return;
+  const warning=force ? '저장하지 않은 작업과 진행 중인 응답·전송이 사라질 수 있습니다. 남아 있는 앱 구성 요소를 강제로 종료할까요?' : '앱의 열린 창에 종료를 요청합니다. 진행 중인 응답·통화·전송을 먼저 확인하세요. 앱에 따라 저장 확인 창이 뜨거나 트레이에 남을 수 있습니다. 계속할까요?';
+  if(!confirm(`${info.title} 전체 종료\n${warning}`)) return;
+  const path=force?'/api/processes/app/force':'/api/processes/app/close';
+  const body=force?{operation_id:state?.operation_id,confirm:true}:{id:group.action.id,confirm:true};
+  appActionStates.set(group.path,{...state,busy:true,message:force?'앱 강제 종료 결과를 확인 중…':'앱에 종료를 요청하고 결과를 확인 중…'});
+  renderResources();
+  try {
+    const result=await resourcePost(path,body);
+    appActionStates.set(group.path,{...result,busy:false});
+    $('app-global-result').textContent=`${info.title}: ${result.message}`;
+    await refreshResources();
+  } catch(e) {
+    const next={...state,busy:false,message:e.message};
+    appActionStates.set(group.path,next); $('app-global-result').textContent=`${info.title}: ${e.message}`;
+  }
+  renderResources();
+}
+function resourceText(tag, text, parent) {
+  const el = document.createElement(tag); el.textContent = text; parent.appendChild(el); return el;
+}
+function sortResourceItems(items, key, direction) {
+  const sign = direction === 'asc' ? 1 : -1;
+  return [...items].sort((a,b) => {
+    const av=a[key], bv=b[key];
+    const ak=typeof av==='number' && Number.isFinite(av), bk=typeof bv==='number' && Number.isFinite(bv);
+    if (ak !== bk) return ak ? -1 : 1;
+    if (ak && av !== bv) return (av-bv)*sign;
+    return String(a.name || a.pid || '').localeCompare(String(b.name || b.pid || ''),'ko');
+  });
+}
+function renderResources() {
+  if (!resourceData) return;
+  const data=resourceData, list=$('resource-list');
+  const opened=new Set(Array.from(list.querySelectorAll('details[open]'),el=>el.dataset.path));
+  list.replaceChildren();
+  const key=$('resource-sort').value, direction=$('resource-direction').value, filter=$('resource-filter').value;
+  const groups=sortResourceItems(data.groups,key,direction).filter(g=>filter==='all' || g.advice?.level===filter);
+  for (const group of groups) {
+    const info=group.advice || {title:group.name,role:'역할 확인 필요',level:'review',label:'확인 후 판단',guidance:'실행 경로와 작업을 먼저 확인하세요.',basis:'분류 정보 없음'};
+    const card=resourceText('article','',list); card.className='resource-card'; card.dataset.name=group.name;
+    resourceText('h3',info.title===group.name ? group.name : `${info.title} · ${group.name}`,card);
+    resourceText('div',`RAM ${group.ram_mb.toFixed(1)} MB · CPU ${group.cpu===null?'측정 대기':group.cpu.toFixed(1)+'%'} · 내부 구성 ${group.processes.length}개`,card).className='resource-metrics';
+    resourceText('p',info.role,card);
+    const advice=resourceText('p','',card);
+    resourceText('span',info.label,advice).className='advice-label advice-'+info.level;
+    resourceText('span',info.guidance,advice);
+    addAppActions(card,group,info);
+    const detail=document.createElement('details'); detail.dataset.path=group.path; detail.open=opened.has(group.path); card.appendChild(detail);
+    resourceText('summary','고급 정보 — 내부 프로세스·실행 경로',detail);
+    resourceText('p','일반적인 앱 종료는 위 버튼을 사용하세요. 아래 번호는 진단용이며 앱을 정리하기 위해 하나씩 선택할 필요가 없습니다.',detail).className='dim';
+    resourceText('p',group.path || '경로 확인 불가',detail).className='dim';
+    resourceText('p',info.basis,detail).className='dim';
+    for (const p of sortResourceItems(group.processes,key,direction)) {
+      const row=resourceText('div',`PID ${p.pid} · RAM ${p.ram_mb} MB · CPU ${p.cpu===null?'대기':p.cpu+'%'}`,detail);
+      row.style.marginBottom='8px';
+      const protectedItem=info.level==='keep' || info.level==='browser' || p.pid===data.monitor_pid;
+      const button=resourceText('button',protectedItem ? (info.level==='browser'?'탭별로 정리하세요':'유지 권장 항목') : '개별 프로세스 강제 종료',row);
+      button.className='btn'; button.style.marginLeft='12px'; button.disabled=protectedItem;
+      button.title=protectedItem ? info.guidance : '앱 메뉴에서 정상 종료하는 방법을 먼저 권장합니다.';
+      button.onclick=async () => {
+        if (!confirm(`${info.title} · PID ${p.pid}\n${p.path}\n${info.guidance}\n강제로 종료하면 저장하지 않은 작업이 사라지거나 연결된 앱이 멈출 수 있습니다. 종료할까요?`)) return;
+        button.disabled=true;
+        try {
+          const result=await resourcePost('/api/processes/terminate',{pid:p.pid,created:p.created,confirm:true});
+          alert(result.message); await refreshResources();
+        } catch(e) {alert(e.message);}
+        finally {button.disabled=false;}
+      };
+    }
+  }
+  if (!groups.length) resourceText('p','이 조건에 해당하는 앱이 없습니다.',list);
+  $('resource-status').textContent=`${groups.length} / ${data.groups.length}개 앱 · ${key==='cpu'?'CPU':'RAM'} ${direction==='asc'?'적은 순':'많은 순'} · 갱신: ${new Date(data.timestamp*1000).toLocaleTimeString()}`;
+  let note=$('resource-note');
+  if (!note) {note=document.createElement('p'); note.id='resource-note'; list.after(note);}
+  note.textContent=data.note+' 조언은 이름·경로에 따른 추정이며 사용 여부와 정상 파일 여부를 보증하지 않습니다.'; note.className='dim';
+}
+async function refreshResources() {
+  if (!$('resource-panel').open || document.hidden || resourceBusy) return;
+  resourceBusy=true;
+  if (!resourceData) $('resource-status').textContent='앱 목록 확인 중…';
+  try {
+    const res=await fetch('/api/processes',{cache:'no-store'});
+    if (!res.ok) throw new Error('목록 조회 실패');
+    resourceData=await res.json(); renderResources();
+  } catch(e) {$('resource-status').textContent='조회 실패: '+e.message;}
+  finally {resourceBusy=false;}
+}
+$('resource-panel').addEventListener('toggle',refreshResources);
+for (const id of ['resource-sort','resource-direction','resource-filter']) {
+  try {
+    const saved=localStorage.getItem('pc-monitor-'+id);
+    if (saved && Array.from($(id).options).some(option=>option.value===saved)) $(id).value=saved;
+  } catch {}
+  $(id).addEventListener('change',()=>{
+    try {localStorage.setItem('pc-monitor-'+id,$(id).value);} catch {}
+    renderResources();
+  });
+}
+setInterval(refreshResources,3000);
 
 // ---------------------------------------------------------------- 서버 통신
 

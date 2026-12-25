@@ -8,7 +8,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 import webbrowser
 
-from monitor import startup, webserver
+from monitor import instance, startup, webserver
 from monitor.collector import Collector
 from monitor.config import Config
 from monitor.logger import MetricsLogger, setup_app_logging
@@ -19,8 +19,6 @@ from monitor.tray import TrayIcon
 
 log = logging.getLogger("main")
 
-_ERROR_ALREADY_EXISTS = 183
-
 
 def _guard_std_streams() -> None:
     """--windowed exe에서는 stdout/stderr가 None → 라이브러리가 쓰기 시도 시 크래시하므로 막는다."""
@@ -28,16 +26,6 @@ def _guard_std_streams() -> None:
         sys.stdout = open(os.devnull, "w")
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w")
-
-
-def _acquire_single_instance():
-    """이미 실행 중이면 None. 반환된 핸들은 프로세스 종료까지 유지해야 한다."""
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateMutexW.restype = ctypes.c_void_p
-    handle = kernel32.CreateMutexW(None, False, "Local\\PCMonitor_SingleInstance")
-    if ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
-        return None
-    return handle
 
 
 def _enable_dpi_awareness() -> None:
@@ -56,9 +44,10 @@ def main() -> None:
     _guard_std_streams()
     setup_app_logging()
 
-    mutex = _acquire_single_instance()
+    # 이미 실행 중이면 기존 인스턴스를 종료시키고 이어받는다 (더블클릭 = 다시 시작)
+    mutex = instance.acquire()
     if mutex is None:
-        log.info("already running; exit")
+        log.warning("previous instance did not exit; giving up")
         return
 
     _enable_dpi_awareness()
@@ -78,6 +67,7 @@ def main() -> None:
     root = tk.Tk()
     root.withdraw()
     root.report_callback_exception = lambda *exc: log.error("tkinter callback error", exc_info=exc)
+    instance.listen_for_restart(lambda: root.after(0, root.quit))
 
     # 2. 데이터 수집기
     collector = Collector(config=config, mock=mock)

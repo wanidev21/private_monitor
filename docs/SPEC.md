@@ -80,6 +80,8 @@ pyinstaller>=6.10.0
 ├── README.md               # 사용자용: 실행/빌드/파일 위치/문제 해결
 ├── main.py                 # 엔트리포인트
 ├── build.bat               # exe 빌드 (CRLF 줄바꿈 필수)
+├── install.bat             # C: 로컬 설치 + 바탕화면/시작 메뉴 바로가기 (CRLF)
+├── setup.bat / setup.ps1   # 원클릭 설치: Python 탐지(없으면 winget 설치 제안) → venv → build.bat → install.bat (CRLF, ps1은 UTF-8 BOM)
 ├── requirements.txt / requirements-dev.txt
 ├── assets/
 │   ├── make_icon.py        # icon.ico 생성
@@ -89,6 +91,7 @@ pyinstaller>=6.10.0
 ├── monitor/
 │   ├── __init__.py
 │   ├── paths.py            # 설정/로그/리소스 경로
+│   ├── instance.py         # 단일 인스턴스 뮤텍스 + 다시 실행 시 기존 인스턴스 교체
 │   ├── config.py           # 설정 로드/검증/원자적 저장
 │   ├── collector.py        # 수집 (psutil, pynvml)
 │   ├── display.py          # 문자열/색상 계산 (순수 함수)
@@ -131,13 +134,14 @@ main():
   win32 아님 → print 후 exit(1)
   _guard_std_streams()        # sys.stdout/stderr가 None(--windowed exe)이면 os.devnull로 대체
   setup_app_logging()
-  _acquire_single_instance()  # CreateMutexW("Local\\PCMonitor_SingleInstance"), GetLastError==183이면 조용히 return
-                              #   kernel32 = WinDLL("kernel32", use_last_error=True), restype c_void_p, 핸들은 프로세스 끝까지 유지
+  instance.acquire()          # 뮤텍스 "Local\\PCMonitor_SingleInstance". 이미 있으면 기존 인스턴스에 재시작 이벤트를 보내고
+                              #   최대 15초 동안 0.2초마다 다시 시도해 이어받음(실패 시 경고 후 return). 핸들은 프로세스 끝까지 유지
   SetProcessDpiAwareness(2)   # PER_MONITOR_AWARE, 반드시 tk.Tk() 전
   mock = "--mock" in sys.argv
   config = Config()
   startup.sync_auto_start(config.auto_start)   # OSError는 로그
   root = tk.Tk(); root.withdraw(); root.report_callback_exception = 로그
+  instance.listen_for_restart(lambda: root.after(0, root.quit))   # 새 인스턴스가 실행되면 정상 종료
   collector = Collector(config, mock);            Thread(collector.run, name="collector", daemon)
   font_names = sorted({f for f in tkfont.families(root) if not f.startswith("@")})   # 메인 스레드에서 1회
   open_web(): webserver.is_running()이면 webbrowser.open("http://127.0.0.1:{web_port}") 아니면 경고 로그
@@ -193,6 +197,15 @@ main():
 - `HOME_ENV = "PC_MONITOR_HOME"`.
 - `get_app_dir()`: `normpath(env or ~/.pc-monitor)` 생성 후 반환. `get_config_path()`, `get_log_dir()`(생성).
 - `get_resource_dir()`: frozen이면 `sys._MEIPASS`, 아니면 프로젝트 루트. `get_template_dir()`, `get_assets_dir()`.
+
+### 6.1-1 instance.py — 단일 인스턴스 + 더블클릭 재시작
+- 목적: 오버레이가 사라지는 등 상태가 이상할 때 **바로가기 더블클릭 = 다시 시작**. (예전엔 두 번째 실행이 조용히 종료돼 복구 수단이 없었음)
+- `_try_create_mutex(name)`: `CreateMutexW` 후 `ERROR_ALREADY_EXISTS`(183)이면 **받은 핸들을 닫고** None (안 닫으면 내 핸들 때문에 뮤텍스 객체가 계속 살아 있어 영원히 이어받지 못함).
+- `request_restart()`: `OpenEventW(EVENT_MODIFY_STATE, "Local\\PCMonitor_Restart")` → `SetEvent`. 이벤트가 없으면(구버전) False.
+- `acquire(timeout=15)`: 획득 실패 → `request_restart` → 0.2초 간격 재시도.
+- `listen_for_restart(on_request, force_exit_sec=6)`: 자동 리셋 이벤트 생성, daemon 스레드가 `WaitForSingleObject(INFINITE)` → `on_request()`(main은 `root.after(0, root.quit)` → 정상 정리 경로) + 6초 뒤 `os._exit(0)` 타이머(메인 스레드가 멈춰 있어도 종료 보장).
+- ctypes argtypes/restype 모두 `wintypes.HANDLE` 등으로 지정.
+- 실측: 이어받기 약 0.4초, 기존 인스턴스는 `stopped`까지 정상 종료.
 
 ### 6.2 config.py
 
@@ -651,6 +664,9 @@ exit /b 1
 - PowerShell에서 실행: `& cmd.exe /c .\build.bat /nopause` (`cmd /c "build.bat /nopause"`처럼 묶으면 명령 이름으로 인식 못 함).
 - **onedir만** 사용(`--onefile` 금지: 시작 느림, 템플릿 경로·백신 오탐). 결과 `dist\PCMonitor\` 폴더째 배포(약 50MB). 실행 메모리 약 100~150MB.
 - 실행 중인 exe가 있으면 `--clean`이 `dist\PCMonitor` 삭제에 실패 → 먼저 종료.
+- **install.bat** (CRLF): `dist\PCMonitor` 확인 → `taskkill /im PCMonitor.exe /f` → `ping -n 3 127.0.0.1`로 대기(`timeout`은 콘솔 입력이 없으면 오류) → `robocopy /MIR`로 `%LOCALAPPDATA%\Programs\PCMonitor` (종료 코드 8 이상이면 실패) → PowerShell `WScript.Shell`로 바탕화면·시작 메뉴(`GetFolderPath('Desktop'/'Programs')`)에 `PC Monitor.lnk` → 설치본 실행(자동 실행 경로가 설치본으로 교체됨). `/nopause` 지원. 옆에 `PCMonitor\PCMonitor.exe`가 있으면 그 폴더를 원본으로 쓴다(Release zip 구성: `PCMonitor-vX.Y.Z\install.bat` + `PCMonitor\`).
+  - 이유: 프로젝트 폴더가 **USB 외장 HDD**에 있으면 디스크 절전/순간 끊김 때 exe 페이지를 못 읽어 `0xc0000006`(STATUS_IN_PAGE_ERROR)으로 프로세스가 즉사했다(app.log에 흔적 없음, 이벤트 로그에만 남음).
+- **setup.bat → setup.ps1** (사용자용 원클릭 설치, README '빠른 설치'): `.venv`가 정상이면 사용(깨졌으면 삭제 후 재생성). 없으면 Python 탐색 — `C:\Python3*`, `%LOCALAPPDATA%\Programs\Python\Python3*`, `%ProgramFiles%\Python3*`(버전 내림차순), `py -3`, PATH의 `python` 순으로 **3.11 이상이며 `WindowsApps`(Store판)가 아닌 것**. 못 찾으면 winget `Python.Python.3.14 --scope user` 설치를 Y/N으로 묻고, 거절·실패 시 python.org 다운로드 페이지를 연다. 이어서 이 폴더 `dist`에서 실행 중인 PCMonitor만 종료 → `build.bat /nopause` → `install.bat /nopause`. bat은 `& (Join-Path $PSScriptRoot 'x.bat')`로 호출(`cmd /c x.bat`은 PowerShell `Set-Location`이 프로세스 현재 폴더를 바꾸지 않아 못 찾음). ps1은 **UTF-8 BOM** 필수(PS 5.1이 BOM 없는 파일을 ANSI로 읽어 한글 깨짐). `.gitattributes`에 `*.bat`, `*.ps1` `eol=crlf`.
 - `nvml.dll`은 드라이버에 포함되므로 `--collect-binaries` 불필요. 빌드 경고 파일 `build\PCMonitor\warn-PCMonitor.txt`에서 핵심 모듈 누락 확인.
 - exe로 실행되면: frozen 경로 분기(`sys._MEIPASS`), 대체 트레이 GUID가 exe 경로 기준으로 달라짐(정상), 자동 실행이 exe 경로로 교체.
 
@@ -681,6 +697,7 @@ exit /b 1
 | test_metrics_logger | 분 경계 평균, 부분 분 flush(중복 없음), GPU 없음 빈칸, 같은 날 재시작 헤더 유지, 날짜 넘김 새 파일 디스크, 7일 정리, 날짜 변경 시 정리, 잠김 파일 순서대로 재시도, poll 중복 방지 |
 | test_startup | 개발 명령(pythonw 실제 경로+main.py), frozen 명령, 등록/유지/갱신/삭제·다른 프로그램 값 보존, 미등록 삭제 안전 |
 | test_webserver | Host 허용 규칙, 인덱스(초기 설정 주입), 외부 Host 403, status/503, history/fonts, config GET, POST 반영+tray.wake, 잘못된 값 422, 폼 415, 배열 422·깨진 JSON 400, **auto_start 변경 시만 sync 호출**, 알림 테스트(200/415/503), 오버레이 미리보기 6종 PNG·잘못된 look 422·옛 `/api/tray-preview` 404·데이터 없음 |
+| test_instance | 임시 이름의 뮤텍스/이벤트로: 첫 획득, 리스너 없으면 타임아웃 후 None, 재시작 요청 → 기존이 해제 → 이어받기 |
 | test_fonts | Segoe UI Semibold → seguisb.ttf, 앞뒤 공백, 없는 글꼴 None |
 
 **수동 검증 방법 (자동화된 화면 확인)**
@@ -716,6 +733,7 @@ exit /b 1
 | 설정 검증 | Pydantic 모델 이중 관리 | `Config.update` 스키마 하나 |
 | 토스트 | 임의 AppUserModelID는 Win11에서 표시 안 될 수 있음 | HKCU AUMID 등록 + 대시보드 테스트 버튼 |
 | 폰트 목록 | PowerShell subprocess는 exe에서 콘솔 깜빡임·느림 | 메인 스레드 `tkinter.font.families()` |
+| 갑자기 사라짐 | 원인 추적 결과 외장 USB 디스크에서 exe 실행 → `0xc0000006` 즉사. 두 번째 실행은 조용히 종료돼 복구 수단 없음 | `install.bat`로 C: 설치 + 바로가기, **다시 실행 = 기존 인스턴스 교체**(`instance.py`) |
 | 네트워크 업로드 색 | `#EF5350`이 배지형의 "부하 높음" 빨강과 헷갈릴 수 있음(안내만, 미변경) | 대시보드 색 설정으로 변경 가능 |
 
 ---
@@ -737,8 +755,8 @@ exit /b 1
 
 ## 11. 실행
 
-- 실행: 개발 `.venv\Scripts\python.exe main.py [--mock]`, exe `dist\PCMonitor\PCMonitor.exe`. 동시에 두 개는 뮤텍스로 막힘.
-- exe로 실행하면 자동 실행 등록이 `"<프로젝트 폴더>\dist\PCMonitor\PCMonitor.exe"`로 바뀐다.
+- 실행: 개발 `.venv\Scripts\python.exe main.py [--mock]`, 설치본 `%LOCALAPPDATA%\Programs\PCMonitor\PCMonitor.exe`(바로가기 `PC Monitor`). 다시 실행하면 기존 인스턴스를 교체(재시작)한다.
+- 설치: `build.bat` → `install.bat`. 자동 실행 등록이 설치본 경로로 바뀐다.
 
 ---
 
@@ -765,7 +783,7 @@ exit /b 1
 
 **오버레이**
 - [ ] 실행 시 주 모니터 `^` 왼쪽, 보조 모니터 시계(및 알림 종) 왼쪽에 설정 순서대로 뜨고 트레이 아이콘은 없다
-- [ ] 두 번 실행하면 두 번째는 조용히 종료
+- [ ] 두 번 실행하면 기존 인스턴스가 정상 종료되고 새 인스턴스가 이어받는다 (app.log `took over from previous instance`)
 - [ ] 우클릭 "오버레이 디자인" 6종이 두 모니터 모두 1초 안에 바뀐다, 값이 바뀌어도 폭/위치가 흔들리지 않는다
 - [ ] 작업표시줄 빈 곳/앱 버튼/시작 버튼을 클릭해도 깜빡이거나 가려지지 않는다
 - [ ] 좌클릭 팝업, 우클릭 메뉴, 호버 툴팁 (두 모니터)
