@@ -15,7 +15,7 @@ $sha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
 $url = "https://github.com/wanidev21/private_monitor/releases/download/v$Version/PCMonitor-v$Version.zip"
 $dir = Join-Path $root "packaging\winget\manifests\w\wanidev21\PCMonitor\$Version"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
-$schema = '1.6.0'
+$schema = '1.28.0'
 
 $files = @{
 "$id.yaml" = @"
