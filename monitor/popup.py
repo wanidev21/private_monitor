@@ -184,7 +184,7 @@ class PopupWindow:
 
         self._rows = []
         if not sections:
-            tk.Label(content, text="표시할 항목이 없습니다.\n대시보드에서 트레이 표시 항목을 선택하세요.",
+            tk.Label(content, text="표시할 항목이 없습니다.\n대시보드에서 작업표시줄에 표시할 항목을 선택하세요.",
                      bg=bg, fg=dim, font=small_font, justify="left").pack(anchor="w", pady=(0, gap))
 
         for section in sections:

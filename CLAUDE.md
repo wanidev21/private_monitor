@@ -35,6 +35,8 @@ Windows 11 작업표시줄 위에 CPU·RAM·GPU·디스크·네트워크 수치�
 & cmd.exe /c .\build.bat /nopause
 # 설치 (%LOCALAPPDATA%\Programs\PCMonitor + 바로가기 + 실행). 사용자용 원클릭은 setup.bat(빌드+설치), SPEC §7
 & cmd.exe /c .\install.bat /nopause
+# 릴리스 zip (install/uninstall.bat + exe 폴더 + chrome_extension) → dist\release\
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\make_release.ps1 -Version X.Y.Z
 ```
 
 ## 아키텍처 한눈에
@@ -46,6 +48,7 @@ Windows 11 작업표시줄 위에 CPU·RAM·GPU·디스크·네트워크 수치�
 | `overlay.py` | **메인 (tk)** | 모니터별 작업표시줄 오버레이 창, 툴팁, 우클릭 메뉴 | §6.9 |
 | `popup.py` | **메인 (tk)** | 좌클릭 상세 팝업 (수치 + 60초 그래프 + 코어 막대) | §6.11 |
 | `collector.py` | collector | psutil + pynvml 수집. `_latest` dict를 **통째로 교체**(수정 금지), 히스토리는 Lock | §5.1, §6.3 |
+| `gpu_generic.py` | collector | D3DKMT 노드/세그먼트/온도 + DXGI 메타데이터, WDDM GPU 선택·NVML 대체 | §6.3 |
 | `tray.py`, `notifyicon.py` | tray | 대체 트레이 아이콘 — 오버레이를 어디에도 못 띄울 때만 | §6.10 |
 | `notifier.py` | notifier | 임계값 판정 + winotify 토스트 (항목별 5분 쿨다운) | §6.14 |
 | `logger.py` | metrics-log | app.log 설정 + 1분 평균 CSV, 7일 보관 | §6.15 |
@@ -70,6 +73,7 @@ Windows 11 작업표시줄 위에 CPU·RAM·GPU·디스크·네트워크 수치�
 - `SetProcessDpiAwareness(2)`는 `tk.Tk()` 전에 호출한다. 좌표는 물리 픽셀, 크기·간격은 DPI 배율을 곱한다. 보조 모니터 좌표는 **음수일 수 있다**.
 
 **오버레이**
+- 화면 캡처는 `winapi.grab_screen_region`. `ImageGrab.grab(all_screens=True)`는 가상 화면 전체를 찍어 1픽셀에도 ~60ms라 쓰지 않는다. 1초·200ms 주기 작업에 비싼 호출을 넣지 말 것 (상주 CPU 목표 <1%).
 - 창 스타일 `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`. **`WS_EX_TRANSPARENT` 금지** (직접 클릭을 받아야 함).
 - 작업표시줄 위에 유지하는 방법은 **소유자 = 작업표시줄**(`GWLP_HWNDPARENT`). 주기적 TOPMOST 재지정은 깜빡여서 사용자가 거부했다.
 - 전체화면 판정은 **Z-order에서 작업표시줄보다 위이면서 그 모니터 전체를 덮는 창**으로, 모니터별로 한다. `is_fullscreen_app_running`/`foreground_fullscreen_monitor`는 다른 모니터 오버레이까지 숨기므로 쓰지 않는다.
@@ -84,7 +88,7 @@ Windows 11 작업표시줄 위에 CPU·RAM·GPU·디스크·네트워크 수치�
 **exe (콘솔 없음)**
 - `sys.stdout/stderr`가 None → main이 devnull로 대체. uvicorn은 `log_config=None` 필수 (없으면 isatty에서 크래시).
 - subprocess를 쓰면 `CREATE_NO_WINDOW`. 글꼴 목록은 PowerShell이 아니라 `tkinter.font.families()`.
-- `build.bat`·`install.bat`·`setup.bat`은 **CRLF**, `setup.ps1`은 **UTF-8 BOM**(PS 5.1 한글)을 유지하고, `if (...)` 블록 안 `echo`에 괄호를 쓰지 않는다. `--onefile` 금지 (onedir만).
+- `build.bat`·`install.bat`·`uninstall.bat`·`setup.bat`은 **CRLF**, `setup.ps1`은 **UTF-8 BOM**(PS 5.1 한글)을 유지하고, `if (...)` 블록 안 `echo`에 괄호를 쓰지 않는다. `--onefile` 금지 (onedir만).
 - 런타임 import를 새로 추가하면 `build.bat`의 `--hidden-import`가 필요한지 `build\PCMonitor\warn-PCMonitor.txt`로 확인한다.
 
 **웹서버**

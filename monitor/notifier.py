@@ -58,7 +58,7 @@ class AlertEvaluator:
                 f"RAM 사용률 {ram['percent']:.0f}% ({ram['used_gb']:.1f} / {ram['total_gb']:.1f} GB)"))
 
         gpu = data.get("gpu")
-        if gpu and gpu["temp"] > thresholds["gpu_temp"]:
+        if gpu and gpu["temp"] is not None and gpu["temp"] > thresholds["gpu_temp"]:
             candidates.append(Alert(
                 "gpu_temp", "GPU 온도 높음",
                 f"GPU 온도 {gpu['temp']}°C (기준 {thresholds['gpu_temp']}°C, 사용률 {gpu['percent']}%)"))

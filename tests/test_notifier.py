@@ -60,6 +60,9 @@ class AlertEvaluatorTest(unittest.TestCase):
         d["gpu"] = None
         self.assertEqual(self.keys(AlertEvaluator(), d), [])
 
+    def test_missing_temperature_does_not_suppress_other_alerts(self):
+        self.assertEqual(self.keys(AlertEvaluator(), data_at(0, gpu_temp=None, ram=95)), ["ram"])
+
 
 class FakeCollector:
     def __init__(self):

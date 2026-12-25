@@ -1,7 +1,8 @@
 """웹 대시보드 서버 (FastAPI + uvicorn). main.py가 daemon 스레드에서 start_webserver를 호출한다.
 
 보안: 127.0.0.1에만 바인드, Host 헤더가 localhost/127.0.0.1이 아니면 403 (DNS rebinding 방지),
-설정 변경 POST는 Content-Type: application/json만 허용 (다른 사이트의 폼 전송 CSRF 차단), CORS 미사용.
+POST는 JSON만 허용하며 실제 본문은 1 MB로 제한. 자원 도구는 명시적 활성화 필요.
+브라우저 API는 조회도 연결 키 필수이며 Chrome 확장 Origin에만 CORS 허용.
 """
 import io
 import logging
@@ -59,20 +60,39 @@ def create_app(collector, config, font_names: list[str], tray=None, template_dir
     async def check_host(request: Request, call_next):
         if not host_allowed(request.headers.get("host", "")):
             return JSONResponse({"detail": "forbidden host"}, status_code=403)
-        if request.url.path.startswith(("/api/browser", "/api/cleanup", "/api/processes")):
+        # Content-Length가 없거나 거짓이어도 실제 수신 바이트로 제한한다.
+        if request.method == "POST":
             try:
                 length = int(request.headers.get("content-length", "0"))
             except ValueError:
                 return JSONResponse({"detail": "잘못된 길이"}, status_code=400)
             if length > 1024*1024 or length < 0:
                 return JSONResponse({"detail": "요청 크기 초과"}, status_code=413)
+            chunks, received = [], 0
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > 1024*1024:
+                    return JSONResponse({"detail": "요청 크기 초과"}, status_code=413)
+                chunks.append(chunk)
+            request._body = b"".join(chunks)  # 하위 핸들러에 제한된 본문만 전달
+        if (request.url.path.startswith(("/api/browser", "/api/cleanup", "/api/processes"))
+                and not config.resource_tools_enabled):
+            return JSONResponse({"detail": "자원 관리 기능이 꺼져 있습니다"}, status_code=404)
         origin = request.headers.get("origin", "")
-        extension = origin.startswith("chrome-extension://") and request.url.path.startswith("/api/browser/")
+        extension = origin.startswith("chrome-extension://") and (request.url.path == "/api/browser" or request.url.path.startswith("/api/browser/"))
         if request.method == "OPTIONS" and extension:
             return Response(status_code=204, headers={"Access-Control-Allow-Origin": origin,
                 "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
                 "Access-Control-Allow-Headers": "Content-Type, X-PC-Monitor-Key", "Vary": "Origin"})
-        response = await call_next(request)
+        if request.url.path.startswith("/api/browser"):
+            try:
+                require_key(request)
+            except HTTPException as e:
+                response = JSONResponse({"detail": e.detail}, status_code=e.status_code)
+            else:
+                response = await call_next(request)
+        else:
+            response = await call_next(request)
         if extension:
             response.headers["Access-Control-Allow-Origin"] = origin
             response.headers["Vary"] = "Origin"
@@ -80,7 +100,8 @@ def create_app(collector, config, font_names: list[str], tray=None, template_dir
 
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request):
-        return templates.TemplateResponse(request, "dashboard.html", {"initial_config": config.snapshot()})
+        return templates.TemplateResponse(request, "dashboard.html", {"initial_config": config.snapshot(), "session_key": browser.token},
+                                          headers={"Cache-Control": "no-store"})
 
     @app.get("/api/status")
     def status():
@@ -89,13 +110,13 @@ def create_app(collector, config, font_names: list[str], tray=None, template_dir
             raise HTTPException(status_code=503, detail="수집 중")
         return data
 
+    @app.get("/api/gpus")
+    def gpus():
+        return JSONResponse(collector.get_gpus(), headers={"Cache-Control": "no-store"})
+
     def require_key(request):
         if not secrets.compare_digest(request.headers.get("x-pc-monitor-key", ""), browser.token):
             raise HTTPException(status_code=403, detail="연결 키가 올바르지 않습니다")
-
-    @app.get("/api/session")
-    def session():
-        return JSONResponse({"key": browser.token}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/browser")
     def browser_status():

@@ -30,11 +30,36 @@ class ConfigTest(unittest.TestCase):
         with open(self.path, encoding="utf-8") as f:
             return json.load(f)
 
+    def test_resource_tools_require_explicit_boolean_opt_in(self):
+        config = Config()
+        self.assertIs(config.resource_tools_enabled, False)
+        for value in (1, 0, 'true', None):
+            with self.assertRaises(ValueError):
+                config.update({'resource_tools_enabled': value})
+        config.update({'resource_tools_enabled': True})
+        self.assertIs(Config().resource_tools_enabled, True)
+        config.update({'resource_tools_enabled': False})
+        self.assertIs(Config().resource_tools_enabled, False)
+
     def test_creates_default_file(self):
         config = Config()
         self.assertEqual(config.snapshot(), DEFAULTS)
         self.assertEqual(self._read_file(), DEFAULTS)
         self.assertEqual(config.web_port, 18099)
+
+    def test_gpu_adapter_validation_and_persistence(self):
+        config = Config()
+        self.assertEqual(config.gpu_adapter, "auto")
+        config.update({"gpu_adapter": " 1002:1234:AMD Radeon "})
+        self.assertEqual(Config().gpu_adapter, "1002:1234:AMD Radeon")
+        for value in (None, True, 1, [], "", "   ", "x" * 257, "AMD\nGPU"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                config.update({"gpu_adapter": value})
+
+    def test_gpu_adapter_bad_file_value_uses_default(self):
+        self._write_raw(json.dumps({"gpu_adapter": 42}))
+        with self.assertLogs("monitor.config", "WARNING"):
+            self.assertEqual(Config().gpu_adapter, "auto")
 
     def test_fills_missing_keys_and_keeps_existing(self):
         self._write_raw(json.dumps({"web_port": 20000, "ui_theme": {"bg": "#000000"}}))

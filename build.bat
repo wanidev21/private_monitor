@@ -7,7 +7,11 @@ cd /d "%~dp0"
 set PY=.venv\Scripts\python.exe
 
 if not exist %PY% (
-    echo [0/4] Creating venv with python.org Python 3.14...
+    if not exist C:\Python314\python.exe (
+        echo No .venv and no C:\Python314\python.exe. Run setup.bat instead - it finds or installs Python.
+        goto :error
+    )
+    echo [0/4] Creating venv with C:\Python314\python.exe...
     C:\Python314\python.exe -m venv .venv || goto :error
 )
 

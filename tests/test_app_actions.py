@@ -109,3 +109,35 @@ class AppActionTest(unittest.TestCase):
             self.actions.force(result['operation_id'])
         with self.assertRaises(ValueError):
             self.actions.force(result['operation_id'])
+
+    def test_codex_review_exception_is_removed(self):
+        self.group.update(name='codex.exe', path=r'C:\Apps\Codex\codex.exe',
+                          advice={'level': 'review', 'title': 'Codex'})
+        target = self.actions.register(self.group)
+        self.assertFalse(target['can_close'])
+        with self.assertRaises(ValueError):
+            self.actions.close(target['id'])
+        self.closer.assert_not_called()
+
+    def test_protected_classification_cannot_be_overridden_by_optional_card(self):
+        for name, path in [('firefox.exe', r'C:\Program Files\Mozilla Firefox\firefox.exe'),
+                           ('nvcontainer.exe', r'C:\Program Files\NVIDIA Corporation\nvcontainer.exe')]:
+            self.group.update(name=name, path=path, advice={'level': 'optional'})
+            target = self.actions.register(self.group)
+            self.assertFalse(target['can_close'])
+            with self.assertRaises(ValueError):
+                self.actions.close(target['id'])
+        self.closer.assert_not_called()
+
+    def test_close_and_force_recheck_live_protection_policy(self):
+        key = self.register()
+        with patch('monitor.app_actions.termination_allowed', return_value=False):
+            with self.assertRaises(ValueError):
+                self.actions.close(key)
+        self.closer.assert_not_called()
+        operation = self.actions.close(key)['operation_id']
+        with patch('monitor.app_actions.termination_allowed', return_value=False):
+            with self.assertRaises(ValueError):
+                self.actions.force(operation)
+        for p in self.processes.values():
+            p.terminate.assert_not_called()

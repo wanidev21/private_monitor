@@ -61,7 +61,7 @@ pyinstaller>=6.10.0
 | psutil | CPU/RAM/디스크/네트워크 | Windows에 온도 API 없음, `cpu_freq()`는 고정값 |
 | nvidia-ml-py (import `pynvml`) | GPU 사용률/온도/VRAM | PyPI `pynvml` 패키지는 deprecated 래퍼 → 설치 금지. GPUtil 금지. `nvml.dll`은 드라이버(System32)에 포함 |
 | tkinter | 오버레이 창, 팝업, 툴팁, 우클릭 메뉴 | 반드시 메인 스레드 |
-| Pillow | 오버레이/아이콘 렌더링, 화면 샘플링 `ImageGrab` | Pillow 12: `getdata()` deprecated → `getchannel()`/`tobytes()` |
+| Pillow | 오버레이/아이콘 렌더링 (화면 캡처는 `winapi.grab_screen_region`) | Pillow 12: `getdata()` deprecated → `getchannel()`/`tobytes()` |
 | pystray | 대체 트레이 아이콘 | 0.19.5의 uID 버그 → 고정 GUID로 우회 (§6.10) |
 | winotify | 토스트 알림 | PowerShell `-Command`, `STARTF_USESHOWWINDOW`(숨김)로 실행 → 콘솔 깜빡임 없음 |
 | FastAPI + uvicorn + Jinja2 | 웹 대시보드 | exe에서 `log_config=None` 필수 |
@@ -81,6 +81,9 @@ pyinstaller>=6.10.0
 ├── main.py                 # 엔트리포인트
 ├── build.bat               # exe 빌드 (CRLF 줄바꿈 필수)
 ├── install.bat             # C: 로컬 설치 + 바탕화면/시작 메뉴 바로가기 (CRLF)
+├── uninstall.bat           # 앱 정상 종료 → Run 값·AUMID·바로가기·설치 폴더 삭제, 설정 폴더는 물어보고 삭제 (CRLF)
+│                           #   설치 폴더는 스크립트 종료 후 별도 PowerShell이 2초 뒤부터 최대 10회 재시도해 삭제(백신·색인기가 막 닫힌 폴더를 잠깐 잡음 — 실측)
+├── tools/make_release.ps1  # Release zip: install.bat + uninstall.bat + PCMonitor\ + chrome_extension\
 ├── setup.bat / setup.ps1   # 원클릭 설치: Python 탐지(없으면 winget 설치 제안) → venv → build.bat → install.bat (CRLF, ps1은 UTF-8 BOM)
 ├── requirements.txt / requirements-dev.txt
 ├── assets/
@@ -186,6 +189,8 @@ main():
 ```
 반올림: cpu/ram/disk 사용률 1자리, GB 1자리, 디스크 MB/s 2자리, 네트워크 KB/s·오늘 MB 1자리.
 
+GPU의 다섯 키는 백엔드와 무관하게 유지한다. 범용 WDDM 경로에서는 `temp`가 `None`일 수 있다(드라이버 미지원/유효하지 않은 온도). 이 경우 온도 표시는 `--`/`--°C` 또는 정보 없음, 사용률·VRAM은 계속 표시한다. 온도 알림은 건너뛰고 CSV 온도 열은 빈칸으로 기록한다. NVML 값과 반올림은 기존 그대로 유지한다.
+
 ### 5.2 표시 항목 키 (`config.tray_visible_items`, 이름은 호환 위해 유지)
 `"cpu"`, `"ram"`, `"gpu"`(사용률), `"gpu_temp"`, `"net_down"`, `"net_up"`, `"disk:C:\\"`(드라이브 문자 대문자). **배열 순서 = 오버레이 배치 순서.** 기본값 `["cpu","ram","gpu","gpu_temp","net_down","net_up"]`.
 
@@ -214,9 +219,11 @@ main():
 {
     "web_port": 18099,
     "update_interval_sec": 2,
+    "gpu_adapter": "auto",
     "alerts_enabled": true,
     "alert_thresholds": {"cpu_percent": 90, "cpu_duration_sec": 10, "ram_percent": 90, "gpu_temp": 85, "disk_percent": 95},
     "auto_start": true,
+    "resource_tools_enabled": false,
     "tray_auto_promote": true,
     "overlay_icon_look": "label",
     "overlay_icon_size": 32,
@@ -238,7 +245,8 @@ main():
 |---|---|
 | web_port | 정수 1024~65535 |
 | update_interval_sec | 정수 1~10 |
-| alerts_enabled, auto_start, tray_auto_promote | bool (정수 불가) |
+| gpu_adapter | 앞뒤 공백 제거 후 1~256자 문자열, 제어문자 금지. 기본 `auto`, 그 외 `/api/gpus`의 안정 ID 또는 어댑터 이름. 존재 여부는 수집기가 판단하며 LUID는 저장하지 않음 |
+| alerts_enabled, auto_start, tray_auto_promote, resource_tools_enabled | bool (정수 불가) |
 | alert_thresholds.cpu_percent / ram_percent / disk_percent | 정수 1~100 |
 | alert_thresholds.cpu_duration_sec | 정수 1~600 |
 | alert_thresholds.gpu_temp | 정수 30~110 |
@@ -277,6 +285,16 @@ main():
 **GPU**: `init_gpu(log_failure=True)` = `nvmlInit()` → `nvmlDeviceGetHandleByIndex(0)`(실패 None). `read_gpu_info(handle)`: `GetUtilizationRates().gpu`, `GetTemperature(NVML_TEMPERATURE_GPU)`, `GetMemoryInfo` used/total GB, `GetName`(bytes면 decode). 실패 시 예외.
 - **재연결 `_collect_gpu()`** (`GPU_RETRY_SEC=30`): 읽기 실패 → 경고 1회 + `nvmlShutdown()` + 핸들 None. 핸들이 None이면(시작 시 실패 포함) 30초마다 `init_gpu(log_failure=False)` 재시도, 복구되면 info `GPU recovered`.
 - 이유: 앱 실행 중 GPU 드라이버 업데이트로 옛 핸들이 무효가 되어 재시작 전까지 GPU가 계속 None이었다(실패 로그도 debug라 안 남았음).
+
+**범용 GPU (`gpu_generic.py`, 64비트 Windows)**
+- `Backend`: `gdi32.D3DKMTEnumAdapters2` → `D3DKMTOpenAdapterFromLuid`. SDK 10.0.26100의 ABI를 사용하며 모든 함수/COM 호출에 argtypes/restype를 지정한다. 열거가 반환하는 핸들과 별도로 연 핸들은 각각 해제하며, 부분 초기화 실패도 정리한다.
+- DXGI `CreateDXGIFactory1`/`EnumAdapters1`/`GetDesc1`의 LUID를 대조해 친숙한 이름과 dedicated memory capacity를 얻는다. DXGI에 해당 LUID가 없으면 KMT adapter registry info/segment size를 사용한다. vendor/device는 `KMTQAITYPE_PHYSICALADAPTERDEVICEIDS`. Microsoft vendor `0x1414`, Basic Render, DXGI software 플래그 및 노드/전용·공유 메모리가 없는 어댑터는 제외한다.
+- `Backend.read(adapter)`: 어댑터의 **모든 노드(엔진)**에 대해 `D3DKMTQueryStatistics(NODE)`의 GlobalInformation.RunningTime(100ns) 누적 차이 ÷ 실제 경과 시간 × 100을 구하고 **최댓값**을 쓴다(작업 관리자 GPU 열과 같은 정의, [Microsoft 설명](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/)). 첫 샘플·카운터 감소·노드 개수 변경은 0, 0~100% 제한, 소수 1자리. 실측(RTX 2060, 14노드, 1초 간격 10회): 전체 최댓값은 작업 관리자 값과 ±1~4 이내(14.8/14.8, 46.1/42.5, 25.0/25), 3D 노드 하나만 보면 디코드·복사 부하를 놓쳐 8.6 대 42.5까지 벌어졌다. 비용 약 5ms/회(3D만 1.3ms) — NVIDIA는 auto에서 NVML을 쓰므로 이 비용은 다른 제조사 GPU에서만 든다(2초 주기 0.25% 이하, 노드가 적은 내장 GPU는 더 작음).
+- VRAM 사용량은 `D3DKMTQueryStatistics(SEGMENT)`의 aperture가 아닌 세그먼트 `BytesResident` 합계. 전용 VRAM이 없는 iGPU의 dedicated total은 0일 수 있으며 shared memory를 dedicated로 보고하지 않는다.
+- 온도는 `D3DKMTQueryAdapterInfo(KMTQAITYPE_ADAPTERPERFDATA=62)`의 deci-Celsius ÷ 10, 소수 1자리. WDDM 2.4+ 선택 기능이며 미지원·0·비정상 범위(>200°C)는 `None`. 미지원 호출은 핸들 수명 동안 재호출하지 않는다.
+- **선택**: `gpu_adapter=auto`는 성공한 기존 첫 NVIDIA NVML 샘플 우선, 실패하면 dedicated capacity가 가장 큰 generic 어댑터. 명시적 generic ID/이름은 해당 어댑터, `nvml:<이름>`은 NVML. 존재하지 않는 선택은 경고 1회 후 auto, 선택을 바꾸거나 다시 발견하면 경고 상태를 초기화한다. generic ID는 `vendor:device:name`으로 LUID를 포함하지 않는다. 동일 모델 여러 장은 이름/ID가 같을 수 있어 첫 번째가 선택된다.
+- collector만 핸들에 접근한다. 토폴로지/메타데이터는 30초마다 갱신하고 동일 LUID의 delta 기준점을 유지한다. 정상 NVML auto 경로에서는 generic 실시간 수집을 하지 않는다. generic 읽기 실패 시 핸들 정리 후 30초 재시도, 열거/읽기 오류는 각각 복구 전 1회 로그. 어댑터 하나 열거 실패는 다른 GPU와 CPU/RAM/I/O에 영향을 주지 않는다.
+- `get_gpus()`는 매 수집 후 통째로 교체한 목록의 복사본만 반환한다. 웹 요청에서는 DXGI/D3DKMT/NVML을 호출하지 않는다. PDH 프로세스×엔진 와일드카드, WMI, subprocess는 사용하지 않는다. steady-state 호출 수는 노드 1개 + 전용 세그먼트 수 + 선택적 온도 1회로 제한한다. 이 PC의 RTX 2060에서 14개 노드 전체 수집은 CPU 약 4.88ms/회로 비싸서 폐기하고 3D 한 개로 줄였다(상주 CPU 예산).
 
 **디스크**
 - 60초마다 `disk_partitions(all=False)` 재조회. `fstype` 빈 문자열이거나 `opts`에 `cdrom`이면 제외. 각 드라이브에 `winapi.get_physical_drive_name(letter)` 매핑 캐시.
@@ -453,15 +471,16 @@ return f"PhysicalDrive{sdn.DeviceNumber}"   # 실패 시 None, finally CloseHand
 - 20px인 이유: 시계 글자 사이 틈뿐 아니라 **시계 오른쪽 알림 종 아이콘과의 약 14px 틈**까지 한 덩어리로 봐야 한다 (6px일 때 종만 시계로 잡혀 오버레이가 시계를 덮음).
 - 이미 표시 중인 자기 오버레이 구간을 `ignore`로 제외 (간격 12 < 틈 허용치 20이므로 필수).
 - 못 찾으면 `bar.right - round(150·배율)`.
-- 캡처: `ImageGrab.grab(bbox=bar, all_screens=True)` — bbox는 실제 화면 좌표(음수 가능).
+- 캡처: `winapi.grab_screen_region(*bar)` — 화면 DC에서 그 사각형만 `BitBlt(SRCCOPY)` → `GetDIBits`(32bpp, 음수 높이) → `Image.frombuffer("RGB", …, "BGRX")`. 좌표는 실제 화면 좌표(음수 가능), layered 창(자기 오버레이)은 찍히지 않는다. **`ImageGrab.grab(all_screens=True)` 금지**: bbox와 무관하게 가상 화면 전체를 캡처한 뒤 잘라 1픽셀에도 약 60ms CPU(두 모니터) → 이 방식은 0.8ms. 결과는 ImageGrab과 안티앨리어싱 픽셀 몇 개가 RGB 1 차이(시계 탐지 임계 40에 무영향).
 
 **`_OverlayWindow`** (작업표시줄 hwnd당 1개)
+- 렌더 캐시: `update()`는 1초마다 불리지만 수집은 기본 2초 → `(look, items, 픽셀 크기, bar 높이, light, 글꼴, data.timestamp, repr(theme))`가 같으면 `render_overlay_strip`을 다시 부르지 않고 지난 strip을 쓴다.
 - 생성: `tk.Toplevel` → withdraw → `overrideredirect(True)` → Canvas(`highlightthickness=0, bd=0`, 이미지 아이템 1개 `anchor="nw"`) → 이벤트 `<Button-1>` 팝업, `<Button-3>` 메뉴, `<Motion>` 툴팁, `<Leave>` 툴팁 숨김 → `update_idletasks` → hwnd = `get_root_hwnd(winfo_id)` → `add_ex_style(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)` (**`WS_EX_TRANSPARENT` 금지** — 클릭을 받아야 함).
 - `update(geometry, look, items, size, font_file, light, data, history, theme) → bool`:
   1. 배율 = dpi/96, 기준점·간격 계산.
   2. `render_overlay_strip(…, round(size·배율), bar_height, …, self.net_units)`.
   3. `compute_placement`가 None이면 hide 후 False.
-  4. 투명 키 색 샘플링: `(anchor - max(1, margin//2), bar.top + 3)` 한 픽셀을 ImageGrab (실패 시 라이트 `(238,238,238)`/다크 `(32,32,32)`). 처음, 테마 변경 시, 60초마다. 색이 바뀌면 `win.configure(bg)`, `win.attributes("-transparentcolor", key)`, `canvas.configure(bg)`.
+  4. 투명 키 색 샘플링: `(anchor - max(1, margin//2), bar.top + 3)` 한 픽셀을 `grab_screen_region` (실패 시 라이트 `(238,238,238)`/다크 `(32,32,32)`). 처음, 테마 변경 시, 60초마다. 색이 바뀌면 `win.configure(bg)`, `win.attributes("-transparentcolor", key)`, `canvas.configure(bg)`.
   5. 그리기: `(크기, 키색, image.tobytes())`가 이전과 같으면 생략. 아니면 키 색 불투명 배경 위에 strip을 `alpha_composite` → RGB `ImageTk.PhotoImage(master=win)`(참조 보관 필수) → 캔버스 이미지 교체. (반투명 가장자리를 미리 작업표시줄 색과 섞어 키 색 투명화 시 테두리 번짐 방지)
   6. hitbox·bar_top 저장. 작업표시줄 hwnd가 바뀌었으면 `set_window_owner`.
   7. 처음 표시 또는 위치 변경 시 `canvas.configure(width,height)` → `deiconify` → `place_topmost`. True.
@@ -478,7 +497,7 @@ return f"PhysicalDrive{sdn.DeviceNumber}"   # 실패 시 None, finally CloseHand
   5. 작업표시줄마다 창을 만들거나 가져와서: `hidden` 또는 covered면 hide + suppressed. 아니면 `update()` 결과로 visible.
   6. **대체 아이콘 = (보이는 창 없음) and (자동 숨김·전체화면으로 숨긴 것도 없음)** — 전체화면/자동 숨김 때문에 트레이 아이콘을 띄우지 않는다. 값이 바뀔 때만 `tray.set_overlay_fallback`.
   7. 툴팁이 떠 있으면 내용 갱신.
-- `_fullscreen_tick()` (200ms): 보이는 창이 있을 때만 `covered_taskbars(self._taskbars)`, 가려진 창 즉시 hide(툴팁도). 다시 보이는 판단은 `_tick`이 한다. (1초 주기만으로는 유튜브 전체화면 전환 직후 오버레이가 잠깐 보였음)
+- `_fullscreen_tick()` (200ms): `winapi.foreground_signature()`(전경 hwnd + 그 창 사각형)가 지난번과 같으면 아무것도 안 한다(창 수백 개 Z-order 순회 생략 — 전체화면 전환은 전경 창이 바뀌거나 전경 창 크기가 바뀐다. 전경이 아닌 창의 전체화면은 1초 `_update`가 잡음). 바뀌었고 보이는 창이 있을 때만 `covered_taskbars(self._taskbars)`, 가려진 창 즉시 hide(툴팁도). 다시 보이는 판단은 `_tick`이 한다. (1초 주기만으로는 유튜브 전체화면 전환 직후 오버레이가 잠깐 보였음)
 - 마우스: 좌클릭 → `on_show_popup`. `<Motion>` → hitbox 안 항목을 찾아 툴팁, 없으면 숨김.
 - 툴팁: 한 개의 `Toplevel`(overrideredirect, topmost, 1px 테두리 Label padx 8 pady 4). 텍스트 `icon_tooltip`. x = 항목 중심 - 폭/2를 그 모니터 좌우 안으로 제한, y = `bar_top - 높이 - 6`.
 - 우클릭 메뉴(`tk.Menu(tearoff=0)`, 한 번 만들고 재사용): `대시보드 열기`(index 0, 서버 없으면 disabled) / `오버레이 디자인` ▶ 6종 radiobutton(StringVar) / `알림` checkbutton / `Windows 시작 시 자동 실행` checkbutton(`startup.apply_auto_start`) / 구분선 / `종료`. 열 때마다 변수들을 config 값으로 맞추고 `tk_popup(x_root, y_root)` → finally `grab_release()`. 디자인 변경은 `config.set` 후 `after(0, _update)`.
@@ -539,13 +558,14 @@ def _shell(self, code, flags, guid, **kwargs):
 ### 6.12 webserver.py
 
 - `create_app(collector, config, font_names, tray=None, template_dir=None, notifier=None, sync_auto_start=None)`: `FastAPI(docs_url=None, redoc_url=None, openapi_url=None)`, Jinja2Templates.
-- **미들웨어**: `Host` 헤더 소문자, `[`로 시작(IPv6)이면 거부, `rsplit(":",1)[0]`이 `localhost`/`127.0.0.1`이 아니면 403 `{"detail":"forbidden host"}` (DNS rebinding 방지). CORS 미들웨어 없음.
+- **미들웨어**: `Host` 헤더 소문자, `[`로 시작(IPv6)이면 거부, `rsplit(":",1)[0]`이 `localhost`/`127.0.0.1`이 아니면 403 `{"detail":"forbidden host"}` (DNS rebinding 방지). 모든 POST는 실제 `request.stream()` 수신 바이트 합계를 **1,048,576바이트**로 제한한다. Content-Length 선검사도 유지하며, 길이 없음·chunked·허위의 작은 길이도 실제 합계가 넘으면 413. 검증한 본문만 하위 JSON 핸들러에 전달한다.
 - `_require_json(request)`: Content-Type(세미콜론 앞)이 `application/json`이 아니면 415 (폼 전송 CSRF 차단).
 
 | 메서드 | 경로 | 동작 |
 |---|---|---|
-| GET | `/` | `TemplateResponse(request, "dashboard.html", {"initial_config": config.snapshot()})` |
+| GET | `/` | config와 `session_key`를 Jinja context로 주입, `Cache-Control: no-store` |
 | GET | `/api/status` | latest, 없으면 503 `"수집 중"` |
+| GET | `/api/gpus` | `{"gpus":[{"id","name","vendor","source":"nvml" 또는 "generic","dedicated_vram_gb"}],"active": ID 또는 null}`. Host 검사 동일, no-store. 첫 수집 전 빈 목록/active null. 실제 사용 중인 ID가 active이며 NVML과 동일 이름의 generic은 중복 제거(명시적으로 generic을 사용 중이면 해당 항목도 유지) |
 | GET | `/api/history` | `get_history()` |
 | GET | `/api/config` | snapshot |
 | POST | `/api/config` | JSON 필수(415) → 파싱 실패 400 → dict 아니면 422 → `config.update` ValueError는 422(메시지 그대로), OSError 500 → 바뀌었으면 `tray.wake()` → **본문에 `auto_start` 키가 있으면 `sync_auto_start(config.auto_start)`**(OSError 500) → `{"changed", "config"}` |
@@ -553,13 +573,33 @@ def _shell(self, code, flags, guid, **kwargs):
 | POST | `/api/alerts/test` | JSON 필수 → notifier 없으면 503 → `send_test()` → `{"sent": true}` |
 | GET | `/api/overlay-preview?look=` | OVERLAY_LOOKS 아니면 422 → `render_overlay_preview(look, items, latest, history, theme, size=overlay_icon_size, light=is_light_taskbar(), font_file=resolve(overlay_font))` PNG, `Cache-Control: no-store` |
 
+- **자원 도구 옵트인**: `resource_tools_enabled` 기본 false. 꺼져 있으면 `/api/processes*`, `/api/cleanup*`, `/api/browser*`는 GET/POST/OPTIONS 모두 404와 한국어 detail을 반환하며 서비스 함수를 호출하지 않는다. 공통 Host·POST 크기 제한은 먼저 적용한다.
+- **연결 키**: `GET /api/session` 제거(404). 앱 생성 시 임의 키를 만들고 대시보드 HTML의 `SESSION_KEY`에 `tojson`으로 주입한다. 설정 API로는 공개하지 않는다. 프로세스 종료·앱 종료·정리 POST와 **모든 `/api/browser*` 요청(조회 포함)** 은 `X-PC-Monitor-Key`를 상수 시간 비교하며 없거나 틀리면 403. 확장 OPTIONS preflight는 키 검사의 예외다.
+- **CORS 선택**: manifest 공개 키/고정 ID 추가 대신 모든 브라우저 API의 키 인증을 선택했다. `chrome-extension://` Origin은 `/api/browser`와 `/api/browser/…`에만 허용하고 `Vary: Origin`을 보낸다. preflight는 GET/POST/OPTIONS 및 Content-Type/X-PC-Monitor-Key만 허용한다. 일반 웹사이트·다른 API·HTML에는 CORS 허용 헤더가 없다. 임의 확장도 키 없이는 탭 정보와 명령을 읽거나 쓸 수 없다.
+
 - `is_running()`: 모듈 전역 `_server`가 있고 `server.started`.
 - `start_webserver(collector, config, font_names, tray, notifier, sync_auto_start)`: 127.0.0.1:port bind 테스트 실패 → 에러 로그 후 return(앱은 계속). `uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port, log_level="warning", log_config=None, access_log=False))` → `_server` 저장 → 로그 `dashboard: http://127.0.0.1:{port}` → `server.run()`. `except BaseException`(바인드 실패 SystemExit 포함) 로그.
   - `log_config=None`: 콘솔 없는 exe에서 uvicorn 기본 로깅이 `sys.stdout.isatty()` 호출로 크래시하는 문제 방지.
 
+### 6.12-1 processes.py / process_advice.py / app_actions.py
+
+- 프로세스 목록은 요청할 때만 수집하며 2초 캐시한다. 실행 경로별 CPU/RAM 합계와 프로세스 PID·생성 시각을 제공한다. 접근 불가 프로세스는 제외한다.
+- `describe_process()`가 이름·경로로 `optional/review/browser/keep` 설명을 분류한다. Windows 경로와 보안/VPN 경로는 keep이다. 추정이며 서명이나 현재 작업 검증은 아니다.
+- **공통 종료 정책** `termination_allowed(name, path, pid, app=False)`: 개별 종료는 optional/review만 허용, keep/browser 및 system/security 등 그 외 등급은 거부한다. Chrome/Edge/Firefox는 경로 불명이어도 프로세스 종료를 거부한다. 목록의 `advice.can_terminate`와 서버의 실제 종료 검증이 같은 함수를 사용한다.
+- 개별 종료는 실행 중인 프로세스의 이름·경로를 다시 판정한다. 생성 시각 불일치, 자기 자신·부모·PID 0/4, 다른 사용자, 빈 경로도 거부한다. `terminate()` 후 1초 대기하며 강제 kill로 확대하지 않는다.
+- **앱 전체 정상/강제 종료는 optional만** 허용한다. Codex(review) 예외는 제거했다. `register()`는 카드 조언과 공통 정책을 모두 검사하고, close/force의 `validate()`는 현재 실행 경로·생성 시각·소유자·공통 정책을 재검사한다. 대상 중 하나라도 보호 대상이면 전체 작업을 중단한다.
+- 앱 대상 ID는 경로·PID·생성 시각 목록의 HMAC이며 120초 만료다. 정상 종료는 해당 구성원의 창에 종료 요청 후 기다린다. 남은 구성원만 별도 operation ID로 강제 종료할 수 있고, 신규 프로세스는 포함하지 않으며 operation은 재사용할 수 없다.
+
+### 6.12-2 cleanup.py / browser.py / chrome_extension
+
+- 정리 API는 옵트인·연결 키·JSON 검사를 거친다. `CleanupInventory`는 `%LOCALAPPDATA%/Temp` 아래 수정·접근 시각이 모두 7일 이상 지난 일반 `.tmp/.temp` 파일만 후보로 제공한다. 최대 300개/10,000 항목/3초이며 제한 도달 여부를 표시한다.
+- 삭제는 `confirm: true`와 검사 때 발급한 ID 목록이 필요하다. 10분 만료, 파일 ID·크기·수정 시각 및 루트 경계/링크 여부를 재검증한다. Windows는 열린 핸들의 실제 경로와 파일 신원을 검사하고 그 핸들로 영구 삭제한다. 폴더·링크·캐시 전체 정리는 하지 않는다.
+- `BrowserBridge`는 연결된 한 프로필의 탭 상태/명령/결과를 메모리에만 저장한다. 탭별 CPU/RAM은 지원하지 않는다. 75초 이내 스냅샷 및 URL 일치가 있어야 focus/discard/close 명령을 발급한다. 활성·소리 재생·고정 탭의 discard는 거부한다.
+- 확장의 connect.html/connect.js에서 **대시보드에 표시한 키와 포트를 사용자가 복사해 입력**하는 흐름을 유지한다. 키는 앱 재시작마다 바뀐다. background.js는 모든 요청에 키를 보내며 **GET에는 Content-Type을 보내지 않고 POST에만 application/json**을 보낸다. 워커는 탭 상태/명령을 동기화하고 시크릿 탭을 제외한다.
+
 ### 6.13 templates/dashboard.html
 
-- 단일 파일, vanilla JS, 외부 리소스 없음. 서버 문자열은 `textContent`/DOM으로만 넣는다. `<script>const INITIAL_CONFIG = {{ initial_config | tojson }};</script>`.
+- 단일 파일, vanilla JS, 외부 리소스 없음. 서버 문자열은 `textContent`/DOM으로만 넣는다. `INITIAL_CONFIG`와 연결 키 `SESSION_KEY`를 Jinja `tojson`으로 주입한다.
 - **CSS 변수**: `--bg --fg --fg-dim --graph-bg --card --accent-cpu --accent-ram --accent-gpu --accent-disk --accent-net-down --accent-net-up --font`. `applyTheme(theme)`가 설정, `--card = mix(bg, graph_bg, 0.6)`, `--font = "<family>", "Segoe UI", sans-serif`(따옴표·역슬래시 제거).
 - **헤더**(sticky): `PC System Monitor` + 상태 문구(`연결 중…`/`실시간`/`수집 중…`/빨간 `연결 끊김 — 재시도 중`/`설정 변경 실패: …` 4초) + `⚙ Settings` 버튼.
 - **카드 그리드** `repeat(auto-fit, minmax(440px, 1fr))`, 그래프 canvas 240×72(모바일 160):
@@ -572,12 +612,14 @@ def _shell(self, code, flags, guid, **kwargs):
 - **tray 체크박스**(이름은 tray지만 오버레이 표시 항목): change 시 목록 끝에 추가/제거 → 즉시 POST, 실패 시 되돌리고 상태 문구. 포커스 없는 체크박스만 config로 동기화.
 - **Settings 패널**(hidden 토글, 그리드 `repeat(auto-fit, minmax(min(460px,100%),1fr))`, `.settings-section{min-width:0}`)
   - **오버레이 디자인**(선택 즉시): 6개 옵션 2열 그리드 `repeat(2, minmax(0,1fr))`(넓은 미리보기가 열을 늘려 옆 섹션을 덮은 문제 방지), 옵션마다 라디오·제목·설명·`/api/overlay-preview?look=…&t=` 이미지(`max-width:100%`), 선택 옵션 테두리 accent_cpu. 패널이 열려 있는 동안 3초마다 미리보기 새로고침. 오버레이 크기 range 24~40(`change` 때 POST, `input` 때 표시값), 오버레이 글꼴 select.
-  - **시작**(선택 즉시): `Windows 시작 시 자동 실행` → POST `auto_start`.
+  - **시작**(선택 즉시): `Windows 시작 시 자동 실행` → POST `auto_start`. `앱별 자원·Chrome 탭·임시 파일 정리 기능 사용` 체크 → 즉시 POST `{resource_tools_enabled: bool}`. 프로세스 종료·파일 영구 삭제가 활성화된다는 한국어 경고를 표시하고 저장 실패 시 체크를 복원한다.
   - **화면**(저장 버튼): 글꼴 select, 글자 크기 3개, 섹션 간격, 갱신 주기 range 1~10(`N초`), 색상 10개 color input(배경, 글자, 보조 글자, 그래프 배경, CPU, RAM, GPU, 디스크, 다운로드, 업로드).
   - **알림**(저장 버튼): 알림 사용 체크 + `테스트 알림 보내기` 버튼(POST `/api/alerts/test` 본문 `{}`), 임계값 5개(CPU 사용률, CPU 지속 시간, RAM 사용률, GPU 온도, 디스크 사용률).
   - `data-dirty` 입력이 바뀌면 formDirty=true, 저장 전 테마 미리 적용. `저장` → `{ui_theme, update_interval_sec, alerts_enabled, alert_thresholds}` POST → `저장했습니다`/`변경 사항이 없습니다`/오류 메시지(빨강). `되돌리기` → 폼·테마 복원.
   - 글꼴 목록이 설정값을 포함하지 않으면 맨 앞에 옵션 추가(`ensureOption`).
 - **실시간 갱신**: `setTimeout` 체인으로 `update_interval_sec`마다 `/api/status`(no-store). timestamp가 바뀐 경우만 히스토리(최근 65초 유지)에 추가하고 다시 그림. 503이면 `수집 중…`. 5초마다 `/api/config` 재조회(다른 곳에서 바뀐 값 반영, 편집 중 폼은 유지). 시작 시 `/api/fonts`, `/api/history`로 초기화. 창 크기 변경 시 그래프 다시 그림.
+- **자원 패널**: 앱별 자원 사용량 / Chrome 탭 상세 / 임시 파일 선택 정리는 비활성 상태에서 서버 렌더링부터 hidden이다. `syncResourceTools()`는 최초 로드·설정 POST 응답·5초 config 재조회 때 폼 편집 여부와 관계없이 표시를 동기화한다. 비활성화하면 패널을 닫고 두 3초 폴링 타이머를 해제한다. 조회 함수도 비활성/문서 숨김/패널 닫힘이면 호출을 중단한다. 활성화 시 타이머는 중복 생성하지 않는다.
+- 연결 키 표시 버튼은 주입된 `SESSION_KEY`를 보여주며 별도 키 API를 호출하지 않는다. `/api/browser` 조회에도 키 헤더를 보낸다. 개별 종료 버튼은 서버가 제공한 `advice.can_terminate`를 따른다.
 - **그래프**(canvas, devicePixelRatio 반영): X=최근 60초, Y=0~100(네트워크는 max×1.15, 최소 64), 채우기 알파 0.3 먼저, 선 1.5px, 네트워크 좌상단 스케일(10px).
 
 ### 6.14 notifier.py
@@ -585,7 +627,7 @@ def _shell(self, code, flags, guid, **kwargs):
 - `APP_ID="PCMonitor.SystemMonitor"`, `APP_DISPLAY_NAME="PC Monitor"`, `COOLDOWN_SEC=300`, `CHECK_INTERVAL_SEC=1.0`.
 - **`AlertEvaluator.evaluate(data, thresholds, now=data.timestamp) → [Alert(key, title, message)]`** — 모두 **초과(>)**:
   - CPU: 초과가 처음 관측된 샘플 시각을 기억, `now - 시작 ≥ cpu_duration_sec`이면 후보. 초과가 아니면(또는 cpu None) 시작 시각 초기화.
-  - RAM/GPU 온도(gpu None이면 건너뜀)/디스크(드라이브별 키 `disk:C:\`) 즉시.
+  - RAM/GPU 온도(gpu 또는 temp가 None이면 건너뜀)/디스크(드라이브별 키 `disk:C:\`) 즉시.
   - 후보마다 같은 key의 마지막 발송 후 300초 미만이면 제외, 아니면 발송 시각 기록.
   - 문구:
     - `CPU 사용률 높음` / `CPU 사용률이 10초 넘게 90%를 넘었습니다 (현재 97%)`
@@ -664,7 +706,7 @@ exit /b 1
 - PowerShell에서 실행: `& cmd.exe /c .\build.bat /nopause` (`cmd /c "build.bat /nopause"`처럼 묶으면 명령 이름으로 인식 못 함).
 - **onedir만** 사용(`--onefile` 금지: 시작 느림, 템플릿 경로·백신 오탐). 결과 `dist\PCMonitor\` 폴더째 배포(약 50MB). 실행 메모리 약 100~150MB.
 - 실행 중인 exe가 있으면 `--clean`이 `dist\PCMonitor` 삭제에 실패 → 먼저 종료.
-- **install.bat** (CRLF): `dist\PCMonitor` 확인 → `taskkill /im PCMonitor.exe /f` → `ping -n 3 127.0.0.1`로 대기(`timeout`은 콘솔 입력이 없으면 오류) → `robocopy /MIR`로 `%LOCALAPPDATA%\Programs\PCMonitor` (종료 코드 8 이상이면 실패) → PowerShell `WScript.Shell`로 바탕화면·시작 메뉴(`GetFolderPath('Desktop'/'Programs')`)에 `PC Monitor.lnk` → 설치본 실행(자동 실행 경로가 설치본으로 교체됨). `/nopause` 지원. 옆에 `PCMonitor\PCMonitor.exe`가 있으면 그 폴더를 원본으로 쓴다(Release zip 구성: `PCMonitor-vX.Y.Z\install.bat` + `PCMonitor\`).
+- **install.bat** (CRLF): `dist\PCMonitor` 확인 → **정상 종료 요청**(PowerShell `[Threading.EventWaitHandle]::OpenExisting('Local\PCMonitor_Restart').Set()` → 최대 10초 `Wait-Process`; 이어받을 새 인스턴스가 없으니 그냥 정리 후 종료 → 마지막 분 CSV flush) → 남아 있으면 `taskkill /f`. (`taskkill` /f 없이 보내는 WM_CLOSE는 tk Toplevel만 하나씩 닫아 정상 종료가 아님) → `robocopy /MIR`로 `%LOCALAPPDATA%\Programs\PCMonitor` (종료 코드 8 이상이면 실패) → PowerShell `WScript.Shell`로 바탕화면·시작 메뉴(`GetFolderPath('Desktop'/'Programs')`)에 `PC Monitor.lnk` → 옆의 `uninstall.bat`을 설치 폴더로 복사 → 시작 메뉴 `PC Monitor Uninstall.lnk` → 설치본 실행(자동 실행 경로가 설치본으로 교체됨). `/nopause` 지원. 경로는 PowerShell에 `$env:PCM_DEST`로 넘긴다(작은따옴표 문자열에 넣으면 사용자 이름의 `'`로 깨짐). 옆에 `PCMonitor\PCMonitor.exe`가 있으면 그 폴더를 원본으로 쓴다(Release zip 구성: `PCMonitor-vX.Y.Z\install.bat` + `PCMonitor\`).
   - 이유: 프로젝트 폴더가 **USB 외장 HDD**에 있으면 디스크 절전/순간 끊김 때 exe 페이지를 못 읽어 `0xc0000006`(STATUS_IN_PAGE_ERROR)으로 프로세스가 즉사했다(app.log에 흔적 없음, 이벤트 로그에만 남음).
 - **setup.bat → setup.ps1** (사용자용 원클릭 설치, README '빠른 설치'): `.venv`가 정상이면 사용(깨졌으면 삭제 후 재생성). 없으면 Python 탐색 — `C:\Python3*`, `%LOCALAPPDATA%\Programs\Python\Python3*`, `%ProgramFiles%\Python3*`(버전 내림차순), `py -3`, PATH의 `python` 순으로 **3.11 이상이며 `WindowsApps`(Store판)가 아닌 것**. 못 찾으면 winget `Python.Python.3.14 --scope user` 설치를 Y/N으로 묻고, 거절·실패 시 python.org 다운로드 페이지를 연다. 이어서 이 폴더 `dist`에서 실행 중인 PCMonitor만 종료 → `build.bat /nopause` → `install.bat /nopause`. bat은 `& (Join-Path $PSScriptRoot 'x.bat')`로 호출(`cmd /c x.bat`은 PowerShell `Set-Location`이 프로세스 현재 폴더를 바꾸지 않아 못 찾음). ps1은 **UTF-8 BOM** 필수(PS 5.1이 BOM 없는 파일을 ANSI로 읽어 한글 깨짐). `.gitattributes`에 `*.bat`, `*.ps1` `eol=crlf`.
 - `nvml.dll`은 드라이버에 포함되므로 `--collect-binaries` 불필요. 빌드 경고 파일 `build\PCMonitor\warn-PCMonitor.txt`에서 핵심 모듈 누락 확인.
@@ -673,6 +715,8 @@ exit /b 1
 ---
 
 ## 8. 테스트
+
+범용 GPU 검증은 `test_gpu_generic` 및 collector/config/display/notifier/webserver 테스트에서 가짜 D3DKMT·시간·백엔드를 사용한다. 최대 엔진 delta/리셋/상한, SDK ABI, software·노드 없음 제외와 핸들 해제, 자동·명시 선택과 fallback 로그, NVML/generic 30초 복구, 온도 None 표시/알림/임시 CSV, `/api/gpus` 계약·Host를 확인한다. 실제 GPU 열거 smoke는 타입만 확인하고 GPU가 없으면 skip한다.
 
 실행: `.venv\Scripts\python.exe -m unittest discover -s tests -t .` (`-t .` 필요 — `tests.test_display`의 `sample_data()`를 다른 테스트가 import). 현재 136개.
 
@@ -713,6 +757,7 @@ exit /b 1
 
 | 주제 | 폐기/문제 | 최종 |
 |---|---|---|
+| 범용 GPU 사용률 | 첫 3D 노드만 조회(1.3ms) → 디코드·복사 부하 누락, 작업 관리자 42.5% 때 8.6% 표시 | 모든 노드 최댓값(5ms, NVIDIA 외 GPU에서만). PDH 프로세스×엔진 열거는 도입하지 않음 |
 | CPU 온도·클럭 | psutil 온도 API 없음, WMI는 관리자·부정확, `cpu_freq` 고정값 | 수집 안 함 |
 | 트레이 더블클릭 | pystray Win32는 더블클릭 미지원, 좌클릭과 충돌 | 좌클릭 팝업, 우클릭 메뉴 |
 | 표시 수단 | ① 트레이 원형 아이콘 → ② 트레이 라벨형/배지형 숫자 아이콘(16px, 3x5→3x7 픽셀 글꼴까지 구현) → 사용자: 글자가 작고 `^` 오른쪽에만 놓임 | **오버레이만**, 트레이는 대체 수단. 숫자 트레이 아이콘·픽셀 글꼴 코드 삭제 |
@@ -756,7 +801,8 @@ exit /b 1
 ## 11. 실행
 
 - 실행: 개발 `.venv\Scripts\python.exe main.py [--mock]`, 설치본 `%LOCALAPPDATA%\Programs\PCMonitor\PCMonitor.exe`(바로가기 `PC Monitor`). 다시 실행하면 기존 인스턴스를 교체(재시작)한다.
-- 설치: `build.bat` → `install.bat`. 자동 실행 등록이 설치본 경로로 바뀐다.
+- 설치: `build.bat` → `install.bat`. 자동 실행 등록이 설치본 경로로 바뀐다. 제거: `uninstall.bat`(시작 메뉴 `PC Monitor Uninstall`).
+- 릴리스: `tools\make_release.ps1 -Version X.Y.Z` → `dist\release\PCMonitor-vX.Y.Z.zip` → `gh release create vX.Y.Z <zip>`.
 
 ---
 

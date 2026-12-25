@@ -57,3 +57,26 @@ class ProcessTest(unittest.TestCase):
             result=ProcessInventory(native=False).terminate(123,1)
             p.terminate.assert_called_once()
             self.assertIn('message',result)
+
+    def test_advice_protected_levels_are_enforced_on_live_process(self):
+        paths = [r'C:\Program Files\Mozilla Firefox\firefox.exe',
+                 r'C:\Program Files\NVIDIA Corporation\nvcontainer.exe',
+                 r'C:\Program Files\Fortinet\FortiClient\FortiTray.exe',
+                 r'C:\Windows\System32\example.exe']
+        for path in paths:
+            p = self.process(123, 1, 0)
+            p.exe.return_value = path
+            p.name.return_value = path.rsplit('\\', 1)[-1]
+            p.parents.return_value = []
+            with patch('monitor.processes.psutil.Process', return_value=p):
+                with self.assertRaises(ValueError, msg=path):
+                    ProcessInventory(native=False).terminate(123, 1)
+            p.terminate.assert_not_called()
+
+    def test_snapshot_exposes_shared_termination_policy(self):
+        p = self.process(123, 1, 0)
+        p.exe.return_value = r'C:\Program Files\NVIDIA Corporation\nvcontainer.exe'
+        with patch('monitor.processes.psutil.process_iter', return_value=[p]):
+            group = ProcessInventory(native=False).snapshot()['groups'][0]
+        self.assertEqual(group['advice']['level'], 'keep')
+        self.assertFalse(group['advice']['can_terminate'])

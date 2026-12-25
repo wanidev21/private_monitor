@@ -8,7 +8,8 @@ async function sync() {
     const base = `http://127.0.0.1:${port}/api/browser/`;
     async function request(path, data) {
       const response = await fetch(base+path, {method:data === undefined ? 'GET':'POST',
-        headers:{'X-PC-Monitor-Key':token,'Content-Type':'application/json'},
+        headers:data === undefined ? {'X-PC-Monitor-Key':token}
+          : {'X-PC-Monitor-Key':token,'Content-Type':'application/json'},
         body:data === undefined ? undefined:JSON.stringify(data), signal:AbortSignal.timeout(5000)});
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       return response.json();

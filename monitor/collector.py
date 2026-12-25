@@ -16,7 +16,7 @@ import time
 
 import psutil
 
-from monitor import winapi
+from monitor import winapi, gpu_generic
 
 try:
     import pynvml  # nvidia-ml-py
@@ -136,6 +136,13 @@ class Collector:
         self._gpu_handle = None
         self._gpu_retry_at = None  # 핸들이 없을 때 다시 초기화를 시도할 monotonic 시각
         self._gpu_lost = False     # 동작하던 GPU가 실패해 재연결을 기다리는 중
+        self._generic = None
+        self._generic_retry_at = None
+        self._generic_lost = False
+        self._generic_enumeration_lost = False
+        self._gpu_inventory = {"gpus": [], "active": None}
+        self._nvml_descriptor = None
+        self._missing_gpu_choice = None
         self._drives = []  # [(mount, physical_drive_name | None)]
         self._drives_checked_at = None
         self._prev_sample_at = None
@@ -188,6 +195,9 @@ class Collector:
 
     def shutdown(self) -> None:
         self.stop()
+        if self._generic is not None:
+            self._generic.close()
+            self._generic = None
         if self._gpu_handle is not None:
             shutdown_gpu()
             self._gpu_handle = None
@@ -224,7 +234,96 @@ class Collector:
             log.info("collect %s recovered", name)
         return value
 
+    def get_gpus(self) -> dict:
+        """Published inventory snapshot; web threads never touch GPU handles."""
+        snapshot = self._gpu_inventory
+        return {"gpus": [dict(g) for g in snapshot["gpus"]], "active": snapshot["active"]}
+
+    def _refresh_generic(self):
+        now = self.clock()
+        if self._generic_retry_at is not None and now < self._generic_retry_at:
+            return
+        self._generic_retry_at = now + self.GPU_RETRY_SEC
+        try:
+            backend = gpu_generic.Backend()
+        except Exception:
+            if not self._generic_enumeration_lost:
+                log.warning("generic GPU unavailable; retrying every %ds", self.GPU_RETRY_SEC,
+                            exc_info=True)
+            self._generic_enumeration_lost = True
+            return
+        if backend.errors:
+            if not self._generic_enumeration_lost:
+                log.warning("generic GPU enumeration incomplete: %s", "; ".join(backend.errors))
+            self._generic_enumeration_lost = True
+        elif self._generic_enumeration_lost:
+            self._generic_enumeration_lost = False
+            log.info("generic GPU enumeration recovered")
+        if self._generic is not None:
+            # Preserve delta baselines across topology refreshes for unchanged LUIDs.
+            old = {str(a.luid): a for a in self._generic.adapters}
+            for adapter in backend.adapters:
+                previous = old.get(str(adapter.luid))
+                if (previous is not None and previous.nodes == adapter.nodes
+                        and previous.node_ordinals == adapter.node_ordinals):
+                    adapter.previous = previous.previous
+                    adapter.sampled_at = previous.sampled_at
+                    adapter.temp_supported = previous.temp_supported
+            self._generic.close()
+        self._generic = backend
+
     def _collect_gpu(self) -> dict | None:
+        self._refresh_generic()
+        choice = getattr(self._config, "gpu_adapter", "auto")
+        adapters = self._generic.adapters if self._generic is not None else []
+        explicit = next((a for a in adapters if choice in (a.id, a.name)), None)
+        nvml_choice = self._nvml_descriptor and choice in (
+            self._nvml_descriptor["id"], self._nvml_descriptor["name"])
+        # Read NVML for auto and its explicit selection. A generic explicit
+        # selection never samples NVML each tick.
+        nvml = self._collect_nvml() if choice == "auto" or nvml_choice or explicit is None else None
+        if nvml is not None:
+            self._nvml_descriptor = {"id": "nvml:" + nvml["name"], "name": nvml["name"],
+                                     "vendor": "NVIDIA", "source": "nvml",
+                                     "dedicated_vram_gb": nvml["vram_total_gb"]}
+            nvml_choice = choice in (self._nvml_descriptor["id"], nvml["name"])
+        missing = choice != "auto" and explicit is None and not nvml_choice
+        if missing:
+            if self._missing_gpu_choice != choice:
+                log.warning("GPU adapter %r missing; falling back to auto", choice)
+                self._missing_gpu_choice = choice
+        else:
+            self._missing_gpu_choice = None
+        automatic = choice == "auto" or missing
+        info, active = None, None
+        if (automatic or nvml_choice) and nvml is not None:
+            info, active = nvml, self._nvml_descriptor["id"]
+        else:
+            selected = max(adapters, key=lambda a: a.dedicated_bytes, default=None) if automatic else explicit
+            if selected is not None:
+                try:
+                    info = self._generic.read(selected)
+                    active = selected.id
+                    if self._generic_lost:
+                        log.info("generic GPU recovered")
+                    self._generic_lost = False
+                except Exception:
+                    if not self._generic_lost:
+                        log.warning("generic GPU read failed; retrying every %ds",
+                                    self.GPU_RETRY_SEC, exc_info=True)
+                    self._generic_lost = True
+                    self._generic.close()
+                    self._generic = None
+                    self._generic_retry_at = self.clock() + self.GPU_RETRY_SEC
+        inventory = [a.descriptor() for a in adapters]
+        if self._nvml_descriptor is not None and self._gpu_handle is not None:
+            inventory = [g for g in inventory if g["name"] != self._nvml_descriptor["name"]
+                         or g["id"] == active]
+            inventory.append(dict(self._nvml_descriptor))
+        self._gpu_inventory = {"gpus": inventory, "active": active}
+        return info
+
+    def _collect_nvml(self) -> dict | None:
         """GPU 정보. 드라이버 업데이트·재설치로 핸들이 무효가 되면 NVML을 닫고
         GPU_RETRY_SEC마다 다시 초기화한다 (처음에 실패한 경우도 같은 방식으로 재시도)."""
         if self._gpu_handle is None:

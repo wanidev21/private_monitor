@@ -13,7 +13,7 @@ import logging
 import time
 import tkinter as tk
 
-from PIL import Image, ImageGrab, ImageTk
+from PIL import Image, ImageTk
 
 from monitor import display, fonts, iconrender, startup, winapi
 from monitor.graph import WINDOW_SEC
@@ -105,6 +105,8 @@ class _OverlayWindow:
         self._clock_at = 0.0
         self._last_drawn = None
         self._photo = None
+        self._render_key = None
+        self._strip = None
 
         win = tk.Toplevel(manager.root)
         win.withdraw()
@@ -129,8 +131,15 @@ class _OverlayWindow:
         scale = geometry.dpi / 96
         bar_height = geometry.bar[3] - geometry.bar[1]
         anchor, margin = self._anchor(geometry, scale)
-        strip, self.net_units = iconrender.render_overlay_strip(
-            look, items, data, history, theme, round(size * scale), bar_height, light, font_file, self.net_units)
+        # 수집은 기본 2초 주기인데 이 함수는 1초마다 불린다. 입력이 같으면 다시 렌더링하지 않는다.
+        render_key = (look, items, round(size * scale), bar_height, light, font_file,
+                      data.get("timestamp") if data else None, repr(theme))
+        if render_key != self._render_key or self._strip is None:
+            self._strip, self.net_units = iconrender.render_overlay_strip(
+                look, items, data, history, theme, round(size * scale), bar_height, light, font_file,
+                self.net_units)
+            self._render_key = render_key
+        strip = self._strip
         placement = compute_placement(anchor, geometry.bar, geometry.tasks, strip.image.width, margin)
         if placement is None:
             self.hide()
@@ -183,7 +192,7 @@ class _OverlayWindow:
         if self.visible and self.placement:
             ignore = (self.placement[0] - left, self.placement[0] + self.placement[2] - left)
         try:
-            strip = ImageGrab.grab(bbox=geometry.bar, all_screens=True).convert("RGB")
+            strip = winapi.grab_screen_region(*geometry.bar)
             found = find_clock_left(strip, round(CLOCK_SEARCH_WIDTH * scale), ignore)
         except OSError:
             found = None
@@ -199,7 +208,7 @@ class _OverlayWindow:
             return
         x, y = anchor - max(1, margin // 2), bar[1] + 3
         try:
-            rgb = tuple(ImageGrab.grab(bbox=(x, y, x + 1, y + 1), all_screens=True).convert("RGB").getpixel((0, 0)))
+            rgb = tuple(winapi.grab_screen_region(x, y, x + 1, y + 1).getpixel((0, 0)))
         except OSError:
             rgb = (238, 238, 238) if light else (32, 32, 32)
         if rgb != self._key_rgb:
@@ -241,6 +250,7 @@ class TaskbarOverlay:
         self._tooltip = None
         self._tooltip_label = None
         self._hover = None  # (창, 항목)
+        self._fg_signature = None
         self._menu = None
         self._look_var = tk.StringVar(root)
         self._alerts_var = tk.BooleanVar(root)
@@ -277,7 +287,11 @@ class TaskbarOverlay:
     def _fullscreen_tick(self) -> None:
         """전체화면 창이 작업표시줄을 덮으면 1초 주기를 기다리지 않고 그 모니터의 오버레이를 바로 숨긴다."""
         try:
-            if any(window.visible for window in self._windows.values()):
+            # 전경 창과 그 위치가 그대로면 전체화면 상태도 그대로다 → 창 수백 개 Z-order 순회 생략.
+            # 그 밖의 경우(전경이 아닌 창이 전체화면이 됨 등)는 1초 주기 _update가 잡는다.
+            signature = winapi.foreground_signature()
+            changed, self._fg_signature = signature != self._fg_signature, signature
+            if changed and any(window.visible for window in self._windows.values()):
                 covered = winapi.covered_taskbars(self._taskbars)
                 for hwnd, window in self._windows.items():
                     if window.visible and hwnd in covered:

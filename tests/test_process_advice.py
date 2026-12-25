@@ -1,5 +1,6 @@
 import unittest
-from monitor.process_advice import describe_process
+from unittest.mock import patch
+from monitor.process_advice import describe_process, termination_allowed
 
 
 class AdviceTest(unittest.TestCase):
@@ -45,3 +46,12 @@ class AdviceTest(unittest.TestCase):
         item=describe_process('msedgewebview2.exe',r'C:\Program Files (x86)\Microsoft\EdgeWebView\Application\145\msedgewebview2.exe')
         self.assertEqual(item['level'],'review')
         self.assertIn('다른 앱',item['role'])
+
+    def test_common_policy_denies_protected_and_unknown_levels(self):
+        for level in ('keep', 'browser', 'system', 'security', 'unknown'):
+            with patch('monitor.process_advice.describe_process', return_value={'level': level}):
+                self.assertFalse(termination_allowed('app.exe', 'J:/app.exe'))
+                self.assertFalse(termination_allowed('app.exe', 'J:/app.exe', app=True))
+        with patch('monitor.process_advice.describe_process', return_value={'level': 'review'}):
+            self.assertTrue(termination_allowed('app.exe', 'J:/app.exe'))
+            self.assertFalse(termination_allowed('app.exe', 'J:/app.exe', app=True))

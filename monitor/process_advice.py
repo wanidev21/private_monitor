@@ -99,3 +99,12 @@ def describe_process(name, path, pid=None, own_pid=None):
                       '직접 실행한 작업인지 먼저 확인하세요. 연결된 앱·서버가 함께 멈출 수 있어 사용량만 보고 종료하지 마세요.', basis)
     return advice(name, '이름·경로만으로 역할을 확인하지 못했습니다.', 'review',
                   '실행 경로와 파일 속성의 게시자를 확인하고, 어떤 앱의 작업인지 확인한 뒤 판단하세요. 확인 전에는 유지하는 편이 좋습니다.', basis)
+
+
+def termination_allowed(name, path, pid=None, *, app=False):
+    """UI와 종료 API의 공통 정책. 앱 전체 종료는 optional에만 제공한다."""
+    level = describe_process(name, path, pid)['level']
+    # 설치 경로가 불명확한 브라우저도 전체 프로세스 종료 대신 탭별로 관리한다.
+    if name.casefold() in {'chrome.exe', 'msedge.exe', 'firefox.exe'}:
+        return False
+    return level == 'optional' if app else level in {'optional', 'review'}

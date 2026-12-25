@@ -113,5 +113,25 @@ class FindCoveredTaskbarsTest(unittest.TestCase):
         self.assertEqual(winapi.find_covered_taskbars(windows, self.MONITORS), {self.PRIMARY, self.SECONDARY})
 
 
+class ScreenGrabTest(unittest.TestCase):
+    def test_region_size_and_mode(self):
+        taskbars = winapi.find_taskbars()
+        if not taskbars:
+            self.skipTest("no taskbar")
+        for g in taskbars:  # 보조 모니터는 좌표가 음수일 수 있다
+            image = winapi.grab_screen_region(*g.bar)
+            self.assertEqual(image.mode, "RGB")
+            self.assertEqual(image.size, (g.bar[2] - g.bar[0], g.bar[3] - g.bar[1]))
+            x, y = g.bar[0], g.bar[1]
+            self.assertEqual(winapi.grab_screen_region(x, y, x + 1, y + 1).size, (1, 1))
+
+    def test_empty_region_raises_oserror(self):
+        with self.assertRaises(OSError):
+            winapi.grab_screen_region(10, 10, 10, 20)
+
+    def test_foreground_signature_is_stable_between_calls(self):
+        self.assertEqual(winapi.foreground_signature(), winapi.foreground_signature())
+
+
 if __name__ == "__main__":
     unittest.main()

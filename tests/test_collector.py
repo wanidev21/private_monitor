@@ -5,6 +5,7 @@ from unittest import mock
 
 from monitor import collector as collector_mod
 from monitor.collector import KB, MB, Collector
+from tests.test_gpu_generic import FakeBackend, adapter
 
 Net = namedtuple("Net", "bytes_sent bytes_recv")
 Io = namedtuple("Io", "read_bytes write_bytes")
@@ -58,6 +59,7 @@ class CollectorTest(unittest.TestCase):
         patches = [
             mock.patch.object(collector_mod, "psutil", self.system),
             mock.patch.object(collector_mod, "init_gpu", return_value=None),
+            mock.patch.object(collector_mod.gpu_generic, "Backend", side_effect=lambda: FakeBackend()),
             mock.patch.object(collector_mod.winapi, "get_physical_drive_name",
                               side_effect={"C": "PhysicalDrive0", "D": None}.get),
         ]
@@ -79,6 +81,102 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(mounts, ["C:\\", "D:\\"])  # cdrom 제외
         self.assertEqual(data["disks"][0]["read_mb_s"], 0.0)
         self.assertIsNone(data["disks"][1]["read_mb_s"])  # 매핑 실패 드라이브
+
+    def test_auto_prefers_nvml(self):
+        generic = FakeBackend([adapter(memory=24)])
+        info = {"name": "NVIDIA", "percent": 1, "temp": 40, "vram_used_gb": 1, "vram_total_gb": 6}
+        self.collector._gpu_handle = "h"
+        with mock.patch.object(collector_mod.gpu_generic, "Backend", return_value=generic), \
+                mock.patch.object(collector_mod, "read_gpu_info", return_value=info):
+            self.assertIs(self.collector._collect_gpu(), info)
+        self.assertEqual(self.collector.get_gpus()["active"], "nvml:NVIDIA")
+
+    def test_auto_uses_largest_generic(self):
+        backend = FakeBackend([adapter("Intel", 1, 0x8086), adapter("AMD", 16)])
+        with mock.patch.object(collector_mod.gpu_generic, "Backend", return_value=backend):
+            self.assertEqual(self.collector._collect_gpu()["name"], "AMD")
+
+    def test_nvml_reconnect_continues_while_generic_is_serving(self):
+        info = {"name": "NVIDIA", "percent": 9, "temp": 41, "vram_used_gb": 1, "vram_total_gb": 6}
+        self.collector._gpu_handle = "old"
+        with mock.patch.object(collector_mod.gpu_generic, "Backend", side_effect=lambda: FakeBackend([adapter()])), \
+                mock.patch.object(collector_mod, "read_gpu_info", side_effect=[OSError("lost"), info]), \
+                mock.patch.object(collector_mod, "shutdown_gpu"), \
+                mock.patch.object(collector_mod, "init_gpu", return_value="new") as init:
+            with self.assertLogs(collector_mod.log, "WARNING"):
+                self.assertEqual(self.collector._collect_gpu()["name"], "AMD")
+            self.now += 29
+            self.assertEqual(self.collector._collect_gpu()["name"], "AMD")
+            init.assert_not_called()
+            self.now += 1
+            with self.assertLogs(collector_mod.log, "INFO"):
+                self.assertIs(self.collector._collect_gpu(), info)
+            init.assert_called_once_with(log_failure=False)
+
+    def test_generic_topology_refresh_preserves_delta_baseline(self):
+        old, new = adapter(), adapter()
+        old.previous, old.sampled_at = (100, 200), 90
+        with mock.patch.object(collector_mod.gpu_generic, "Backend",
+                               side_effect=[FakeBackend([old]), FakeBackend([new])]):
+            self.collector._collect_gpu()
+            self.now += 30
+            self.collector._collect_gpu()
+        self.assertEqual(new.previous, (100, 200))
+        self.assertEqual(new.sampled_at, 90)
+
+    def test_explicit_generic_and_live_config_switch(self):
+        intel, amd = adapter("Intel", 1, 0x8086), adapter("AMD", 16)
+        self.collector._config = type("Config", (), {"gpu_adapter": intel.id})()
+        with mock.patch.object(collector_mod.gpu_generic, "Backend", return_value=FakeBackend([intel, amd])), \
+                mock.patch.object(collector_mod, "read_gpu_info") as read:
+            self.assertEqual(self.collector._collect_gpu()["name"], "Intel")
+            self.collector._config.gpu_adapter = amd.name
+            self.assertEqual(self.collector._collect_gpu()["name"], "AMD")
+            read.assert_not_called()
+
+    def test_missing_choice_falls_back_and_logs_once(self):
+        self.collector._config = type("Config", (), {"gpu_adapter": "removed"})()
+        with mock.patch.object(collector_mod.gpu_generic, "Backend", return_value=FakeBackend([adapter()])), \
+                self.assertLogs(collector_mod.log, "WARNING") as logs:
+            self.assertEqual(self.collector._collect_gpu()["name"], "AMD")
+            self.collector._collect_gpu()
+        self.assertEqual(len(logs.output), 1)
+
+    def test_generic_failure_retries_and_logs_once_until_recovery(self):
+        broken, working = FakeBackend([adapter()]), FakeBackend([adapter()])
+        broken.fail = True
+        with mock.patch.object(collector_mod.gpu_generic, "Backend", side_effect=[broken, broken, working]) as init:
+            with self.assertLogs(collector_mod.log, "WARNING") as logs:
+                self.assertIsNone(self.collector._collect_gpu())
+                self.assertIsNone(self.collector._collect_gpu())
+                self.now += 30
+                self.assertIsNone(self.collector._collect_gpu())
+            self.assertEqual(len(logs.output), 1)
+            self.assertEqual(init.call_count, 2)
+            self.now += 30
+            with self.assertLogs(collector_mod.log, "INFO"):
+                self.assertEqual(self.collector._collect_gpu()["name"], "AMD")
+        self.assertTrue(broken.closed)
+
+    def test_generic_startup_failure_is_throttled(self):
+        with mock.patch.object(collector_mod.gpu_generic, "Backend", side_effect=OSError("driver")) as init:
+            with self.assertLogs(collector_mod.log, "WARNING") as logs:
+                self.collector._collect_gpu()
+                self.collector._collect_gpu()
+                self.now += 30
+                self.collector._collect_gpu()
+            self.assertEqual(len(logs.output), 1)
+            self.assertEqual(init.call_count, 2)
+
+    def test_inventory_is_a_copy_and_shutdown_closes_backend(self):
+        backend = FakeBackend([adapter()])
+        with mock.patch.object(collector_mod.gpu_generic, "Backend", return_value=backend):
+            self.collector._collect_gpu()
+        inventory = self.collector.get_gpus()
+        inventory["gpus"][0]["name"] = "changed"
+        self.assertEqual(self.collector.get_gpus()["gpus"][0]["name"], "AMD")
+        self.collector.shutdown()
+        self.assertTrue(backend.closed)
 
     def test_gpu_reinitializes_after_driver_update(self):
         info = {"name": "GPU", "percent": 10, "temp": 40, "vram_used_gb": 1.0, "vram_total_gb": 6.0}

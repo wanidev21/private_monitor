@@ -3,10 +3,9 @@ import os
 import math
 import threading
 import time
-from pathlib import Path
 
 import psutil
-from monitor.process_advice import describe_process
+from monitor.process_advice import describe_process, termination_allowed
 from monitor.app_actions import AppActions
 
 
@@ -65,6 +64,7 @@ class ProcessInventory:
             for group in groups.values():
                 pid = group['processes'][0]['pid'] if len(group['processes']) == 1 else None
                 group['advice'] = describe_process(group['name'], group['path'], pid)
+                group['advice']['can_terminate'] = termination_allowed(group['name'], group['path'], pid)
                 group['action'] = self.apps.register(group)
             result = {"timestamp": time.time(), "monitor_pid": os.getpid(), "groups": sorted(groups.values(), key=lambda g: g["ram_mb"], reverse=True),
                       "note": "접근 권한이 없는 프로세스는 목록에서 제외됩니다. RAM은 프로세스 작업 집합 합계로 공유 메모리가 중복될 수 있습니다. CPU는 PC 전체 기준이며 첫 측정은 대기입니다."}
@@ -83,11 +83,8 @@ class ProcessInventory:
             raise ValueError('프로세스가 변경되었습니다. 목록을 새로 확인하세요')
         current = psutil.Process()
         path = p.exe()
-        system = os.path.normcase(os.path.abspath(os.environ.get('SystemRoot', r'C:\Windows')))
         if (pid in protected or p.username().casefold() != current.username().casefold()
-                or not path or Path(os.path.normcase(os.path.abspath(path))).is_relative_to(Path(system))
-                or p.name().casefold() in {'chrome.exe', 'msedge.exe', 'explorer.exe', 'dwm.exe',
-                    'winlogon.exe', 'csrss.exe', 'lsass.exe', 'services.exe', 'smss.exe', 'svchost.exe'}):
+                or not path or not termination_allowed(p.name(), path, pid)):
             raise ValueError('보호 대상입니다. 브라우저는 탭별 조치를 사용하세요')
         # psutil은 생성 시각을 검사해 PID 재사용으로 다른 프로세스를 종료하는 것을 방지한다.
         p.terminate()

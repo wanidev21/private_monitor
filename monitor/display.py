@@ -78,7 +78,7 @@ def _circle_tooltip_parts(data: dict, items: list[str], compact: bool) -> list[s
             if "gpu" in items:
                 values.append(f"{gpu['percent']}%")
             if "gpu_temp" in items:
-                values.append(f"{gpu['temp']}°C")
+                values.append(f"{gpu['temp']}°C" if gpu['temp'] is not None else "--°C")
             parts.append("GPU: " + " ".join(values))
 
         elif item in ("net_down", "net_up"):
@@ -315,7 +315,8 @@ def popup_texts(section: str, data: dict | None) -> tuple[str, str, float | None
         gpu = data.get("gpu")
         if not gpu:
             return "N/A", "", None
-        return (f"{gpu['temp']}°C   {gpu['percent']}%",
+        temp = f"{gpu['temp']}°C" if gpu['temp'] is not None else "--°C"
+        return (f"{temp}   {gpu['percent']}%",
                 f"VRAM {gpu['vram_used_gb']:.1f} / {gpu['vram_total_gb']:.1f} GB", None)
     if section == "net":
         net = data.get("network")
@@ -349,7 +350,7 @@ def _icon_tooltip(item: str, data: dict) -> str:
             return "GPU 정보 없음"
         if item == "gpu":
             return f"GPU 사용률 {gpu['percent']}% (VRAM {gpu['vram_used_gb']:.1f} / {gpu['vram_total_gb']:.1f} GB)"
-        return f"GPU 온도 {gpu['temp']}°C"
+        return f"GPU 온도 {gpu['temp']}°C" if gpu['temp'] is not None else "GPU 온도 정보 없음"
     if item in ("net_down", "net_up"):
         net = data.get("network")
         name = "다운로드" if item == "net_down" else "업로드"

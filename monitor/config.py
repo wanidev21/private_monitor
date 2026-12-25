@@ -22,6 +22,7 @@ OVERLAY_LOOKS = ("label", "badge", "gauge", "ring", "spark", "text")
 DEFAULTS = {
     "web_port": 18099,
     "update_interval_sec": 2,
+    "gpu_adapter": "auto",
     "alerts_enabled": True,
     "alert_thresholds": {
         "cpu_percent": 90,
@@ -31,6 +32,7 @@ DEFAULTS = {
         "disk_percent": 95,
     },
     "auto_start": True,
+    "resource_tools_enabled": False,
     "tray_auto_promote": True,
     "overlay_icon_look": "label",
     "overlay_icon_size": 32,
@@ -100,6 +102,13 @@ def _font_family(value):
     return value.strip()
 
 
+def _gpu_adapter(value):
+    if (not isinstance(value, str) or not value.strip() or len(value) > 256
+            or any(ord(c) < 32 for c in value)):
+        raise ValueError("1~256자 GPU 식별자 문자열이어야 합니다")
+    return value.strip()
+
+
 _SIMPLE_ITEMS = ("cpu", "ram", "gpu", "gpu_temp", "net_down", "net_up")
 _DISK_ITEM_RE = re.compile(r"^disk:([A-Za-z]):\\$")
 
@@ -131,6 +140,7 @@ def _tray_items(value):
 SCHEMA = {
     "web_port": _int(1024, 65535),
     "update_interval_sec": _int(1, 10),
+    "gpu_adapter": _gpu_adapter,
     "alerts_enabled": _bool,
     "alert_thresholds": {
         "cpu_percent": _int(1, 100),
@@ -140,6 +150,7 @@ SCHEMA = {
         "disk_percent": _int(1, 100),
     },
     "auto_start": _bool,
+    "resource_tools_enabled": _bool,
     "tray_auto_promote": _bool,
     "overlay_icon_look": _choice(OVERLAY_LOOKS),
     "overlay_icon_size": _int(24, 40),

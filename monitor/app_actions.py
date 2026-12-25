@@ -9,6 +9,7 @@ import time
 from time import monotonic
 
 import psutil
+from monitor.process_advice import termination_allowed
 
 
 class AppActions:
@@ -27,7 +28,7 @@ class AppActions:
         signature = repr((path, rows)).encode()
         key = hmac.new(self.secret, signature, hashlib.sha256).hexdigest()
         eligible = (group['advice']['level'] == 'optional'
-                    or group['name'].casefold() == 'codex.exe' and group['advice']['title'] == 'Codex')
+                    and termination_allowed(group['name'], group['path'], app=True))
         # 같은 python/node 실행 파일을 공유하는 서로 다른 작업을 일괄 종료하지 않는다.
         eligible = eligible and all(pid != os.getpid() for pid, _ in rows)
         with self.lock:
@@ -48,7 +49,8 @@ class AppActions:
             try:
                 p = psutil.Process(pid)
                 if (pid in protected or abs(p.create_time()-created) > 0.00001
-                        or ntpath.normcase(p.exe()) != target['path'] or p.username().casefold() != owner):
+                        or ntpath.normcase(p.exe()) != target['path'] or p.username().casefold() != owner
+                        or not termination_allowed(ntpath.basename(p.exe()), p.exe(), pid, app=True)):
                     raise ValueError('앱 구성이 변경되었거나 보호 대상입니다. 새로 확인하세요')
                 alive.append(p)
             except psutil.NoSuchProcess:

@@ -391,3 +391,75 @@ def get_physical_drive_name(letter: str) -> str | None:
         return f"PhysicalDrive{sdn.DeviceNumber}" if ok else None
     finally:
         _k32.CloseHandle(handle)
+
+
+# --- 화면 일부 캡처 ---------------------------------------------------------
+# PIL.ImageGrab.grab(all_screens=True)는 bbox와 관계없이 가상 화면 전체를 캡처한 뒤 잘라내서
+# 1픽셀을 얻는 데도 두 모니터 기준 약 60ms CPU가 들었다. 필요한 영역만 BitBlt로 복사한다.
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+                ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+                ("biClrImportant", wintypes.DWORD)]
+
+
+_gdi = ctypes.WinDLL("gdi32", use_last_error=True)
+_u32.GetDC.restype = wintypes.HDC
+_u32.GetDC.argtypes = [wintypes.HWND]
+_u32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+_gdi.CreateCompatibleDC.restype = wintypes.HDC
+_gdi.CreateCompatibleDC.argtypes = [wintypes.HDC]
+_gdi.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+_gdi.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+_gdi.SelectObject.restype = wintypes.HGDIOBJ
+_gdi.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+_gdi.BitBlt.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                        wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+_gdi.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
+                           ctypes.POINTER(_BITMAPINFOHEADER), wintypes.UINT]
+_gdi.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+_gdi.DeleteDC.argtypes = [wintypes.HDC]
+_SRCCOPY = 0x00CC0020
+
+
+def grab_screen_region(left: int, top: int, right: int, bottom: int):
+    """화면(가상 데스크톱 물리 좌표, 음수 가능)의 사각형을 RGB PIL 이미지로. 계층(layered) 창은 제외된다
+    (ImageGrab 기본값과 같음 — 자기 오버레이가 찍히지 않는다). 실패하면 OSError."""
+    from PIL import Image
+    width, height = right - left, bottom - top
+    if width <= 0 or height <= 0:
+        raise OSError("empty region")
+    screen = _u32.GetDC(None)
+    if not screen:
+        raise OSError("GetDC failed")
+    memdc = bitmap = old = None
+    try:
+        memdc = _gdi.CreateCompatibleDC(screen)
+        bitmap = _gdi.CreateCompatibleBitmap(screen, width, height)
+        if not memdc or not bitmap:
+            raise OSError("bitmap allocation failed")
+        old = _gdi.SelectObject(memdc, bitmap)
+        if not _gdi.BitBlt(memdc, 0, 0, width, height, screen, left, top, _SRCCOPY):
+            raise OSError("BitBlt failed")
+        header = _BITMAPINFOHEADER(biSize=ctypes.sizeof(_BITMAPINFOHEADER), biWidth=width,
+                                   biHeight=-height, biPlanes=1, biBitCount=32)  # 음수 높이 = 위에서 아래
+        buffer = ctypes.create_string_buffer(width * height * 4)
+        if _gdi.GetDIBits(memdc, bitmap, 0, height, buffer, ctypes.byref(header), 0) != height:
+            raise OSError("GetDIBits failed")
+        return Image.frombuffer("RGB", (width, height), buffer.raw, "raw", "BGRX", 0, 1)
+    finally:
+        if old:
+            _gdi.SelectObject(memdc, old)
+        if bitmap:
+            _gdi.DeleteObject(bitmap)
+        if memdc:
+            _gdi.DeleteDC(memdc)
+        _u32.ReleaseDC(None, screen)
+
+
+def foreground_signature() -> tuple:
+    """(전경 창, 그 창 사각형). 200ms 전체화면 검사에서 바뀐 게 없으면 전체 Z-order 순회를 건너뛰는 데 쓴다."""
+    hwnd = _u32.GetForegroundWindow()
+    return hwnd, _rect(hwnd)

@@ -20,6 +20,11 @@ class FakeCollector:
     def get_history(self, window_sec=60):
         return [self.latest] if self.latest else []
 
+    def get_gpus(self):
+        return {"gpus": [{"id": "1002:1234:AMD", "name": "AMD", "vendor": "AMD",
+                          "source": "generic", "dedicated_vram_gb": 8.0}],
+                "active": "1002:1234:AMD"}
+
 
 class FakeTray:
     def __init__(self):
@@ -49,6 +54,15 @@ class FakeNotifier:
 
 
 class WebserverTest(unittest.TestCase):
+    def test_gpu_inventory_shape_and_host_protection(self):
+        response = self.client.get("/api/gpus")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), self.collector.get_gpus())
+        self.assertEqual(set(response.json()["gpus"][0]),
+                         {"id", "name", "vendor", "source", "dedicated_vram_gb"})
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(self.client.get("/api/gpus", headers={"host": "evil.example"}).status_code, 403)
+
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="pcmon-web-")
         self._old_home = os.environ.get(paths.HOME_ENV)
